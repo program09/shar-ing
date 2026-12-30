@@ -291,6 +291,92 @@ class AppStrings {
       _t('Atenuar pantalla física del teléfono', 'Dim physical phone screen');
   String get restorePhoneScreenAction =>
       _t('Restaurar brillo del teléfono', 'Restore phone brightness');
+  String get mirrorModeLan => _t('Red local', 'Local network');
+  String get mirrorModeAdbUsb => _t('ADB USB', 'ADB USB');
+  String get mirrorModeAdbWifi => _t('ADB Wi-Fi', 'ADB Wi-Fi');
+  String get adbTurnScreenOff => _t(
+        'Apagar pantalla del celular (100 %)',
+        'Turn off phone screen (100%)',
+      );
+  String get adbTurnScreenOffDesc => _t(
+        'Apaga por completo el panel físico del teléfono mientras ves y controlas desde el Mac.',
+        'Completely turns off the physical phone display while viewing and controlling from your Mac.',
+      );
+  String get adbEnableAudio => _t(
+        'Recibir audio en el Mac',
+        'Receive audio on Mac',
+      );
+  String get adbEnableAudioDesc => _t(
+        'Redirige el sonido del teléfono a tu Mac y silencia el altavoz del celular.',
+        'Redirects phone sound to your Mac and mutes the phone speaker.',
+      );
+  String get adbAlwaysOnTop => _t(
+        'Ventana siempre encima',
+        'Keep window always on top',
+      );
+  String get adbEnableWifiFromUsb =>
+      _t('Activar ADB Wi-Fi', 'Enable ADB Wi-Fi');
+  String get adbNoUsbDevices => _t(
+        'No se detectó ningún teléfono por USB. Conecta el cable y activa Depuración USB en el teléfono.',
+        'No USB phone detected. Connect the cable and enable USB Debugging on your phone.',
+      );
+  String get adbNoWifiDevices => _t(
+        'No hay teléfonos conectados por ADB Wi-Fi todavía.',
+        'No phones connected over ADB Wi-Fi yet.',
+      );
+  String get adbWifiConnectTitle =>
+      _t('Conectar por IP (ADB Wi-Fi)', 'Connect by IP (ADB Wi-Fi)');
+  String get adbWifiAddressLabel =>
+      _t('Dirección IP:puerto (ej. 192.168.15.11:5555)', 'IP:port (e.g. 192.168.15.11:5555)');
+  String get adbConnectButton => _t('Conectar', 'Connect');
+  String get adbPairWifiToggle =>
+      _t('Emparejar con código (Android 11+)', 'Pair with code (Android 11+)');
+  String get adbPairQrButton => _t('Conectar con QR', 'Connect with QR');
+  String get adbQrDialogTitle =>
+      _t('Vincular Android con código QR', 'Pair Android with QR code');
+  String get adbQrDialogHint => _t(
+        'En tu Android abre Ajustes → Opciones de desarrollador → Depuración inalámbrica → Vincular dispositivo con un código QR y escanea este código.',
+        'On your Android open Settings → Developer options → Wireless debugging → Pair device with QR code and scan this code.',
+      );
+  String get adbQrWaiting =>
+      _t('Esperando escaneo desde Android...', 'Waiting for Android scan...');
+  String get adbQrPairing =>
+      _t('Emparejando dispositivo...', 'Pairing device...');
+  String get adbQrConnecting =>
+      _t('Conectando por Wi-Fi...', 'Connecting over Wi-Fi...');
+  String get adbPairCodeLabel =>
+      _t('Código de 6 dígitos', '6-digit code');
+  String get adbPairButton => _t('Emparejar', 'Pair');
+  String get adbOpenScreen =>
+      _t('Abrir pantalla (60 FPS)', 'Open screen (60 FPS)');
+  String get adbSessionActiveTitle => _t(
+        'Pantalla abierta en modo rápido (60 FPS)',
+        'Screen open in fast mode (60 FPS)',
+      );
+  String get adbSessionActiveBody => _t(
+        'La pantalla del celular está controlada desde la ventana dedicada (atajos en ventana: ⌥+⇧+O encender pantalla física, ⌥+O apagarla).',
+        'Your phone screen is running in the dedicated window (window shortcuts: ⌥+⇧+O turn physical screen on, ⌥+O turn it off).',
+      );
+  String get adbWakePhysicalScreen =>
+      _t('Encender pantalla', 'Turn screen on');
+  String get adbTurnOffPhysicalScreen =>
+      _t('Apagar pantalla', 'Turn screen off');
+  String get adbMissingTools => _t(
+        'Falta instalar scrcpy o ADB en este Mac. Ejecuta: brew install scrcpy',
+        'scrcpy or ADB is missing on this Mac. Run: brew install scrcpy',
+      );
+  String get adbDevModeUsbHint => _t(
+        'Requiere activar el Modo desarrollador en tu Android (Ajustes → Acerca del teléfono → pulsa 7 veces en Número de compilación) y habilitar Depuración USB.',
+        'Requires Developer mode on your Android (Settings → About phone → tap Build number 7 times) and enabling USB debugging.',
+      );
+  String get lanMirrorTempHint => _t(
+        'Sesión temporal sin cables ni Modo desarrollador: se detiene automáticamente al bloquear el celular y solo atenúa el brillo físico. Para 60 FPS, uso con pantalla bloqueada y apagado físico al 100 %, usa ADB USB o ADB Wi-Fi.',
+        'Temporary wireless session without Developer mode: ends automatically when you lock the phone and only dims physical brightness. For 60 FPS, lock-screen support, and 100% physical screen-off, use ADB USB or ADB Wi-Fi.',
+      );
+  String get adbDevModeWifiHint => _t(
+        'Requiere activar el Modo desarrollador y Depuración inalámbrica en tu Android. Si es la primera vez sin cable, usa "Emparejar con código" (en Depuración inalámbrica → Vincular con código) y luego escribe aquí la IP y puerto principal de esa pantalla. También puedes activarlo en 1 clic desde la pestaña ADB USB.',
+        'Requires Developer mode and Wireless debugging on your Android. On first wireless setup, use "Pair with code" (Wireless debugging → Pair device with pairing code), then enter the main IP:port shown on that screen here. You can also enable it in 1 click from the ADB USB tab.',
+      );
   String get incomingMirrorTitle =>
       _t('Solicitud para ver pantalla', 'Screen mirror request');
   String incomingMirrorBody(String peer) => _t(

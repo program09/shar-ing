@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../features/media_gallery/media_picker_service.dart';
+import '../../features/screen_mirror/adb_scrcpy_service.dart';
 import '../../features/screen_mirror/android_mirror_service.dart';
 import '../storage/android_storage_service.dart';
 import '../storage/file_opener_service.dart';
@@ -29,6 +30,7 @@ class SharingController extends ChangeNotifier {
 
   final MediaPickerService _mediaPicker;
   final HistoryDatabase _historyDb;
+  final AdbScrcpyService _adbScrcpy = AdbScrcpyService();
   final bool enableNativeBridge;
 
   static const _prefDeviceName = 'sharing_device_name';
@@ -81,6 +83,16 @@ class SharingController extends ChangeNotifier {
   final ValueNotifier<Uint8List?> mirrorFrameNotifier =
       ValueNotifier<Uint8List?>(null);
 
+  // ADB / scrcpy mode state (macOS)
+  AdbScrcpyEnvironment _adbEnv =
+      const AdbScrcpyEnvironment(adbPath: null, scrcpyPath: null);
+  List<AdbDevice> _adbDevices = const [];
+  bool _adbLoading = false;
+  bool _adbTurnScreenOff = true;
+  bool _adbAudioEnabled = false;
+  bool _adbAlwaysOnTop = false;
+  AdbDevice? _activeAdbDevice;
+
   Timer? _pollTimer;
   StreamSubscription<String>? _eventSub;
   StreamSubscription<Uint8List>? _mirrorClientFrameSub;
@@ -116,6 +128,18 @@ class SharingController extends ChangeNotifier {
   bool get mirrorAudioEnabled => _mirrorAudioEnabled;
   bool get mirrorScreenDimmed => _mirrorScreenDimmed;
   String get activeMirrorDeviceName => _activeMirrorDeviceName ?? 'Android';
+  AdbScrcpyEnvironment get adbEnv => _adbEnv;
+  List<AdbDevice> get adbDevices => List.unmodifiable(_adbDevices);
+  List<AdbDevice> get adbUsbDevices =>
+      _adbDevices.where((d) => !d.isWifi && d.isReady).toList(growable: false);
+  List<AdbDevice> get adbWifiDevices =>
+      _adbDevices.where((d) => d.isWifi && d.isReady).toList(growable: false);
+  bool get adbLoading => _adbLoading;
+  bool get isAdbMirrorActive => _adbScrcpy.isRunning;
+  String? get activeAdbSerial => _adbScrcpy.activeSerial;
+  bool get adbTurnScreenOff => _adbTurnScreenOff;
+  bool get adbAudioEnabled => _adbAudioEnabled;
+  bool get adbAlwaysOnTop => _adbAlwaysOnTop;
   double get mirrorAspectRatio =>
       (_mirrorWidth > 0 && _mirrorHeight > 0)
           ? (_mirrorWidth / _mirrorHeight).clamp(0.35, 2.2)
@@ -1333,6 +1357,220 @@ class SharingController extends ChangeNotifier {
     );
   }
 
+  Future<void> refreshAdbDevices() async {
+    if (!Platform.isMacOS) return;
+    _adbLoading = true;
+    notifyListeners();
+    try {
+      _adbEnv = await _adbScrcpy.checkEnvironment();
+      _adbDevices = await _adbScrcpy.listDevices();
+    } finally {
+      _adbLoading = false;
+      notifyListeners();
+    }
+  }
+
+  void setAdbTurnScreenOff(bool enabled) {
+    _adbTurnScreenOff = enabled;
+    notifyListeners();
+  }
+
+  void setAdbAudioEnabled(bool enabled) {
+    _adbAudioEnabled = enabled;
+    notifyListeners();
+  }
+
+  void setAdbAlwaysOnTop(bool enabled) {
+    _adbAlwaysOnTop = enabled;
+    notifyListeners();
+  }
+
+  Future<bool> enableAdbWifiFromUsb(String usbSerial) async {
+    if (!Platform.isMacOS) return false;
+    _adbLoading = true;
+    notifyListeners();
+    final res = await _adbScrcpy.enableWifiFromUsb(usbSerial);
+    _bannerMessage = res.ok
+        ? 'ADB Wi-Fi activado en ${res.endpoint}. Ya puedes desconectar el cable USB.'
+        : 'No se pudo activar ADB Wi-Fi: ${res.message}';
+    _adbDevices = await _adbScrcpy.listDevices();
+    _adbLoading = false;
+    notifyListeners();
+    return res.ok;
+  }
+
+  Future<bool> connectAdbWifi(String hostPort) async {
+    if (!Platform.isMacOS) return false;
+    _adbLoading = true;
+    notifyListeners();
+    final res = await _adbScrcpy.connectWifi(hostPort);
+    _bannerMessage = res.ok
+        ? 'Conectado por ADB Wi-Fi a ${res.endpoint}.'
+        : 'No se pudo conectar por ADB Wi-Fi: ${res.message}';
+    _adbDevices = await _adbScrcpy.listDevices();
+    _adbLoading = false;
+    notifyListeners();
+    return res.ok;
+  }
+
+  AdbQrPairingSession createAdbQrSession() =>
+      _adbScrcpy.createQrPairingSession();
+
+  Future<String?> discoverAdbMdnsConnectEndpoint() =>
+      _adbScrcpy.findBestMdnsConnectEndpoint();
+
+  /// Checks if Android has scanned the QR code and advertised the matching
+  /// `_adb-tls-pairing._tcp` service. When found, pairs and auto-connects.
+  /// Returns `null` if not scanned yet, or an [AdbActionResult] once attempted.
+  Future<AdbActionResult?> pollAdbQrPairing(
+    AdbQrPairingSession session, {
+    void Function(String stage)? onStage,
+  }) async {
+    if (!Platform.isMacOS) return null;
+    final services = await _adbScrcpy.listMdnsServices();
+    AdbMdnsService? pairingMatch;
+    for (final svc in services) {
+      if (svc.serviceType == '_adb-tls-pairing._tcp' &&
+          svc.instanceName == session.serviceName) {
+        pairingMatch = svc;
+        break;
+      }
+    }
+    if (pairingMatch == null) return null;
+
+    onStage?.call('pairing');
+    final pairRes =
+        await _adbScrcpy.pairWifi(pairingMatch.endpoint, session.password);
+    if (!pairRes.ok) {
+      _bannerMessage = 'Error al emparejar por QR: ${pairRes.message}';
+      notifyListeners();
+      return pairRes;
+    }
+
+    onStage?.call('connecting');
+    // Modern ADB auto-connects the paired phone via mDNS (_adb-tls-connect._tcp).
+    // Check for that first so we don't create a duplicate IP:port connection.
+    for (int attempt = 0; attempt < 5; attempt++) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      final current = await _adbScrcpy.listDevices();
+      final autoConnected = current.any(
+        (d) => d.isReady && d.serial.contains('_adb-tls-connect'),
+      );
+      if (autoConnected) {
+        _adbDevices = current;
+        _bannerMessage = 'Conectado por QR correctamente.';
+        notifyListeners();
+        return pairRes;
+      }
+    }
+
+    // Fallback: if ADB didn't auto-connect via mDNS, connect explicitly by IP:port.
+    final targetIp = pairingMatch.ip;
+    final updated = await _adbScrcpy.listMdnsServices();
+    String? connectEndpoint;
+    for (final svc in updated) {
+      if (svc.serviceType == '_adb-tls-connect._tcp' && svc.ip == targetIp) {
+        connectEndpoint = svc.endpoint;
+        break;
+      }
+    }
+
+    if (connectEndpoint != null) {
+      final connRes = await _adbScrcpy.connectWifi(connectEndpoint);
+      _adbDevices = await _adbScrcpy.listDevices();
+      _bannerMessage = connRes.ok
+          ? 'Conectado por QR a $connectEndpoint.'
+          : 'Emparejado por QR. Conecta manualmente a $connectEndpoint.';
+      notifyListeners();
+      return connRes;
+    }
+
+    _adbDevices = await _adbScrcpy.listDevices();
+    _bannerMessage =
+        'Emparejado por QR correctamente. Ahora pulsa Conectar con la IP y puerto del teléfono.';
+    notifyListeners();
+    return pairRes;
+  }
+
+  Future<bool> pairAdbWifi(String hostPort, String code) async {
+    if (!Platform.isMacOS) return false;
+    _adbLoading = true;
+    notifyListeners();
+    final res = await _adbScrcpy.pairWifi(hostPort, code);
+    _bannerMessage = res.ok
+        ? 'Emparejado con Depuración inalámbrica. Ahora conéctate con el puerto de conexión.'
+        : 'No se pudo emparejar ADB Wi-Fi: ${res.message}';
+    _adbDevices = await _adbScrcpy.listDevices();
+    _adbLoading = false;
+    notifyListeners();
+    return res.ok;
+  }
+
+  Future<void> disconnectAdbWifi(String endpoint) async {
+    if (!Platform.isMacOS) return;
+    if (_adbScrcpy.activeSerial == endpoint) {
+      await stopAdbMirror();
+    }
+    await _adbScrcpy.disconnectWifi(endpoint);
+    await refreshAdbDevices();
+  }
+
+  Future<void> startAdbMirror(AdbDevice device) async {
+    if (!Platform.isMacOS) return;
+    // Stop LAN mirror if active so both don't fight over the phone display.
+    if (_activeMirrorSessionId != null) {
+      await stopMirrorSession();
+    }
+    _activeAdbDevice = device;
+    final res = await _adbScrcpy.startScrcpy(
+      serial: device.serial,
+      windowTitle: 'SHAR-ING · ${device.displayName}',
+      turnScreenOff: _adbTurnScreenOff,
+      enableAudio: _adbAudioEnabled,
+      alwaysOnTop: _adbAlwaysOnTop,
+      onExit: (err) {
+        if (!_adbScrcpy.isRunning) {
+          _activeAdbDevice = null;
+        }
+        if (err != null && err.isNotEmpty) {
+          _bannerMessage = 'Pantalla ADB finalizada: $err';
+        }
+        notifyListeners();
+      },
+    );
+    if (!res.ok) {
+      _activeAdbDevice = null;
+      _bannerMessage = res.message;
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleAdbPhysicalScreenPower() async {
+    final device = _activeAdbDevice;
+    if (!Platform.isMacOS || device == null || !isAdbMirrorActive) return;
+    final nextTurnOff = !_adbTurnScreenOff;
+    _adbTurnScreenOff = nextTurnOff;
+    notifyListeners();
+
+    await _adbScrcpy.stopScrcpy();
+    if (!nextTurnOff) {
+      await _adbScrcpy.wakePhysicalScreen(device.serial);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    await startAdbMirror(device);
+  }
+
+  Future<void> stopAdbMirror() async {
+    final serial = _adbScrcpy.activeSerial;
+    final wasOff = _adbTurnScreenOff;
+    _activeAdbDevice = null;
+    await _adbScrcpy.stopScrcpy();
+    if (serial != null && wasOff) {
+      await _adbScrcpy.wakePhysicalScreen(serial);
+    }
+    notifyListeners();
+  }
+
   void sendRemoteTap(double xNorm, double yNorm) {
     final sid = _activeMirrorSessionId;
     if (sid == null || !enableNativeBridge) return;
@@ -1440,6 +1678,7 @@ class SharingController extends ChangeNotifier {
     _pollTimer?.cancel();
     _eventSub?.cancel();
     _cleanupMirrorState();
+    _adbScrcpy.stopScrcpy();
     mirrorFrameNotifier.dispose();
     if (enableNativeBridge) {
       rust_api.stopEngine();
