@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -27,6 +28,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _pairingDialogOpen = false;
   bool _offerDialogOpen = false;
   int _lastDropCounter = 0;
+  String? _toastMessage;
+  Timer? _toastTimer;
 
   @override
   void initState() {
@@ -36,8 +39,19 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    _toastTimer?.cancel();
     widget.controller.removeListener(_onControllerChanged);
     super.dispose();
+  }
+
+  void _showCompactToast(String message) {
+    _toastTimer?.cancel();
+    setState(() => _toastMessage = message);
+    _toastTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) {
+        setState(() => _toastMessage = null);
+      }
+    });
   }
 
   void _onControllerChanged() {
@@ -46,17 +60,13 @@ class _HomeScreenState extends State<HomeScreen> {
       _lastDropCounter = widget.controller.dropEventCounter;
       _selectedIndex = 1;
     }
-    setState(() {});
 
     final banner = widget.controller.bannerMessage;
     if (banner != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(banner)));
-        widget.controller.clearBanner();
-      });
+      widget.controller.clearBanner();
+      _showCompactToast(banner);
+    } else {
+      setState(() {});
     }
 
     final pairing = widget.controller.pendingPairing;
@@ -206,6 +216,86 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
 
+    Widget compactToastOverlay() {
+      final msg = _toastMessage;
+      if (msg == null) return const SizedBox.shrink();
+      final theme = Theme.of(context);
+      final isDark = theme.brightness == Brightness.dark;
+      return Positioned(
+        top: isMac ? 62 : 12,
+        right: 16,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 340),
+          child: Material(
+            color: Colors.transparent,
+            child: AnimatedOpacity(
+              opacity: 1,
+              duration: const Duration(milliseconds: 180),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xFF2C2C2E).withValues(alpha: 0.94)
+                      : const Color(0xFFFFFFFF).withValues(alpha: 0.96),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isDark
+                        ? Colors.white.withValues(alpha: 0.14)
+                        : Colors.black.withValues(alpha: 0.10),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.12),
+                      blurRadius: 16,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.info_outline_rounded,
+                      size: 16,
+                      color: theme.colorScheme.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        msg,
+                        style: theme.textTheme.bodySmall,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () {
+                        _toastTimer?.cancel();
+                        setState(() => _toastMessage = null);
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          Icons.close,
+                          size: 14,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     if (isMac) {
       final theme = Theme.of(context);
       final isDark = theme.brightness == Brightness.dark;
@@ -303,6 +393,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
             if (widget.controller.isDraggingFiles) dropOverlay(),
+            compactToastOverlay(),
           ],
         ),
       );
@@ -402,6 +493,7 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           mainContent,
           if (widget.controller.isDraggingFiles) dropOverlay(),
+          compactToastOverlay(),
         ],
       ),
       bottomNavigationBar: isWide

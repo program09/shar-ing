@@ -967,9 +967,6 @@ class SharingController extends ChangeNotifier {
       }
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_prefAutoAccept, enabled);
-      _bannerMessage = enabled
-          ? 'Aceptación automática activada para dispositivos emparejados.'
-          : 'Se pedirá confirmación antes de recibir archivos.';
       notifyListeners();
     } catch (e) {
       _bannerMessage = 'No se pudo cambiar la configuración: $e';
