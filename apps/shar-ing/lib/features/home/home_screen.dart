@@ -1,0 +1,416 @@
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/bridge/sharing_controller.dart';
+import '../../core/l10n/app_strings.dart';
+import '../../core/theme/macos_glass.dart';
+import '../discovery/discovery_tab.dart';
+import '../media_gallery/media_gallery_tab.dart';
+import '../pairing/pairing_dialog.dart';
+import '../settings/settings_tab.dart';
+import '../transfer/incoming_offer_dialog.dart';
+import '../transfer/transfers_tab.dart';
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key, required this.controller});
+
+  final SharingController controller;
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  int _selectedIndex = 0;
+  String? _targetDeviceId;
+  bool _pairingDialogOpen = false;
+  bool _offerDialogOpen = false;
+  int _lastDropCounter = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onControllerChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    if (widget.controller.dropEventCounter != _lastDropCounter) {
+      _lastDropCounter = widget.controller.dropEventCounter;
+      _selectedIndex = 1;
+    }
+    setState(() {});
+
+    final banner = widget.controller.bannerMessage;
+    if (banner != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(banner)));
+        widget.controller.clearBanner();
+      });
+    }
+
+    final pairing = widget.controller.pendingPairing;
+    if (pairing != null && !_pairingDialogOpen) {
+      _pairingDialogOpen = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => PairingDialog(
+            prompt: pairing,
+            onAccept: () {
+              Navigator.of(ctx).pop();
+              widget.controller.respondToPairing(true);
+            },
+            onReject: () {
+              Navigator.of(ctx).pop();
+              if (pairing.isIncoming) {
+                widget.controller.respondToPairing(false);
+              }
+            },
+          ),
+        );
+        _pairingDialogOpen = false;
+      });
+    }
+
+    final offer = widget.controller.pendingOffer;
+    if (offer != null && !_offerDialogOpen) {
+      _offerDialogOpen = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => IncomingOfferDialog(
+            offer: offer,
+            onAccept: () {
+              Navigator.of(ctx).pop();
+              widget.controller.respondToOffer(true);
+              setState(() => _selectedIndex = 2);
+            },
+            onReject: () {
+              Navigator.of(ctx).pop();
+              widget.controller.respondToOffer(false);
+            },
+          ),
+        );
+        _offerDialogOpen = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
+    final sectionTitles = [
+      s.devices,
+      s.files,
+      s.transfers,
+      s.settings,
+    ];
+    final isMac = Platform.isMacOS;
+    final isWide = MediaQuery.sizeOf(context).width >= 760;
+    final activeCount = widget.controller.activeTransfers.length;
+
+    final pages = [
+      DiscoveryTab(
+        controller: widget.controller,
+        onSelectDeviceForSend: (device) {
+          setState(() {
+            _targetDeviceId = device.deviceId;
+            _selectedIndex = 1;
+          });
+        },
+      ),
+      MediaGalleryTab(
+        controller: widget.controller,
+        initialTargetDeviceId: _targetDeviceId,
+      ),
+      TransfersTab(controller: widget.controller),
+      SettingsTab(controller: widget.controller),
+    ];
+
+    Widget body = pages[_selectedIndex];
+    if (widget.controller.startupError != null) {
+      body = Column(
+        children: [
+          MaterialBanner(
+            content: Text(
+              '${s.connectionUnavailable}: ${widget.controller.startupError}',
+            ),
+            actions: [
+              TextButton(
+                onPressed: widget.controller.initialize,
+                child: Text(s.retry),
+              ),
+            ],
+          ),
+          Expanded(child: body),
+        ],
+      );
+    }
+
+    Widget dropOverlay() => Positioned.fill(
+      child: IgnorePointer(
+        child: Container(
+          color: Theme.of(context)
+              .colorScheme
+              .primaryContainer
+              .withValues(alpha: 0.72),
+          child: Center(
+            child: LiquidGlassSurface(
+              borderRadius: 24,
+              blurSigma: 28,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 36,
+                vertical: 28,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.file_upload_outlined,
+                    size: 52,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    s.dropOverlayTitle,
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleLarge
+                        ?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    s.dropOverlaySubtitle,
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (isMac) {
+      final theme = Theme.of(context);
+      final isDark = theme.brightness == Brightness.dark;
+      return Scaffold(
+        backgroundColor: Colors.transparent,
+        body: Stack(
+          children: [
+            Row(
+              children: [
+                MacOsFinderSidebar(
+                  selectedIndex: _selectedIndex,
+                  onSelectIndex: (i) => setState(() => _selectedIndex = i),
+                  controller: widget.controller,
+                  onQuickSelectDevice: (deviceId) {
+                    setState(() {
+                      _targetDeviceId = deviceId;
+                      _selectedIndex = 1;
+                    });
+                  },
+                ),
+                Expanded(
+                  child: Container(
+                    color: theme.colorScheme.surface,
+                    child: Column(
+                      children: [
+                        // Native macOS unified toolbar aligned with traffic lights
+                        Container(
+                          height: 52,
+                          padding: const EdgeInsets.symmetric(horizontal: 20),
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? const Color(0xFF232325)
+                                : const Color(0xFFFAFAFC),
+                            border: Border(
+                              bottom: BorderSide(
+                                color: isDark
+                                    ? Colors.white.withValues(alpha: 0.08)
+                                    : Colors.black.withValues(alpha: 0.08),
+                              ),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Text(
+                                sectionTitles[_selectedIndex],
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const Spacer(),
+                              if (_selectedIndex == 0)
+                                IconButton(
+                                  tooltip: s.searchNearbyTooltip,
+                                  onPressed: widget.controller.rescanNetwork,
+                                  icon: const Icon(Icons.refresh, size: 19),
+                                ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isDark
+                                      ? Colors.white.withValues(alpha: 0.08)
+                                      : Colors.black.withValues(alpha: 0.05),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.wifi_tethering,
+                                      size: 14,
+                                      color: theme.colorScheme.primary,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      s.localNetwork,
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Expanded(child: body),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (widget.controller.isDraggingFiles) dropOverlay(),
+          ],
+        ),
+      );
+    }
+
+    // Android / Mobile Material 3 layout
+    final destinations = [
+      NavigationDestination(
+        icon: const Icon(Icons.devices_outlined),
+        selectedIcon: const Icon(Icons.devices),
+        label: s.devices,
+      ),
+      NavigationDestination(
+        icon: const Icon(Icons.folder_copy_outlined),
+        selectedIcon: const Icon(Icons.folder_copy),
+        label: s.files,
+      ),
+      NavigationDestination(
+        icon: Badge(
+          isLabelVisible: activeCount > 0,
+          label: Text('$activeCount'),
+          child: const Icon(Icons.swap_vert_outlined),
+        ),
+        selectedIcon: Badge(
+          isLabelVisible: activeCount > 0,
+          label: Text('$activeCount'),
+          child: const Icon(Icons.swap_vert),
+        ),
+        label: s.transfers,
+      ),
+      NavigationDestination(
+        icon: const Icon(Icons.settings_outlined),
+        selectedIcon: const Icon(Icons.settings),
+        label: s.settings,
+      ),
+    ];
+
+    final Widget mainContent = isWide
+        ? Row(
+            children: [
+              NavigationRail(
+                selectedIndex: _selectedIndex,
+                onDestinationSelected: (i) =>
+                    setState(() => _selectedIndex = i),
+                labelType: NavigationRailLabelType.all,
+                destinations: [
+                  NavigationRailDestination(
+                    icon: const Icon(Icons.devices_outlined),
+                    selectedIcon: const Icon(Icons.devices),
+                    label: Text(s.devices),
+                  ),
+                  NavigationRailDestination(
+                    icon: const Icon(Icons.folder_copy_outlined),
+                    selectedIcon: const Icon(Icons.folder_copy),
+                    label: Text(s.files),
+                  ),
+                  NavigationRailDestination(
+                    icon: Badge(
+                      isLabelVisible: activeCount > 0,
+                      label: Text('$activeCount'),
+                      child: const Icon(Icons.swap_vert_outlined),
+                    ),
+                    selectedIcon: Badge(
+                      isLabelVisible: activeCount > 0,
+                      label: Text('$activeCount'),
+                      child: const Icon(Icons.swap_vert),
+                    ),
+                    label: Text(s.transfers),
+                  ),
+                  NavigationRailDestination(
+                    icon: const Icon(Icons.settings_outlined),
+                    selectedIcon: const Icon(Icons.settings),
+                    label: Text(s.settings),
+                  ),
+                ],
+              ),
+              const VerticalDivider(width: 1),
+              Expanded(child: body),
+            ],
+          )
+        : body;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Row(
+          children: [
+            Icon(Icons.bolt_rounded),
+            SizedBox(width: 8),
+            Text(
+              'SHAR-ING',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ],
+        ),
+      ),
+      body: Stack(
+        children: [
+          mainContent,
+          if (widget.controller.isDraggingFiles) dropOverlay(),
+        ],
+      ),
+      bottomNavigationBar: isWide
+          ? null
+          : NavigationBar(
+              selectedIndex: _selectedIndex,
+              onDestinationSelected: (i) => setState(() => _selectedIndex = i),
+              destinations: destinations,
+            ),
+    );
+  }
+}

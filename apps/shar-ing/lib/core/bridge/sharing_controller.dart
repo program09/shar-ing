@@ -1,0 +1,1053 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../features/media_gallery/media_picker_service.dart';
+import '../storage/android_storage_service.dart';
+import '../storage/file_opener_service.dart';
+import '../storage/history_database.dart';
+import 'engine_models.dart';
+import 'generated/api.dart' as rust_api;
+import 'generated/frb_generated.dart';
+
+/// Central application controller bridging Flutter UI with the Rust core engine.
+class SharingController extends ChangeNotifier {
+  SharingController({
+    MediaPickerService? mediaPicker,
+    HistoryDatabase? historyDb,
+    this.enableNativeBridge = true,
+  })  : _mediaPicker = mediaPicker ?? MediaPickerService(),
+        _historyDb = historyDb ?? HistoryDatabase();
+
+  final MediaPickerService _mediaPicker;
+  final HistoryDatabase _historyDb;
+  final bool enableNativeBridge;
+
+  static const _prefDeviceName = 'sharing_device_name';
+  static const _prefDownloadDir = 'sharing_download_dir';
+  static const _prefHistory = 'sharing_transfer_history';
+  static const _prefAutoAccept = 'sharing_auto_accept_transfers';
+  static const _prefThemeMode = 'sharing_theme_mode';
+  static const _prefLocaleCode = 'sharing_locale_code';
+  static const MethodChannel _dropChannel =
+      MethodChannel('dev.sharing.shar_ing/drop');
+
+  bool _initialized = false;
+  bool _starting = false;
+  String? _startupError;
+  String _engineVersion = '0.1.0';
+  rust_api.EngineStatusDto? _status;
+  bool _autoAcceptTransfers = false;
+  ThemeMode _themeMode = ThemeMode.system;
+  String _localeCode = 'system'; // 'system', 'es', 'en'
+  bool _hasExternalStorageAccess = true;
+  bool _isDraggingFiles = false;
+  int _dropEventCounter = 0;
+  Map<String, String> _androidPublicPaths = {};
+
+  List<rust_api.DiscoveredDeviceDto> _discoveredDevices = [];
+  List<rust_api.PairedDeviceDto> _pairedDevices = [];
+  final List<SelectedMediaItem> _selectedMedia = [];
+  final Map<String, ActiveTransfer> _activeTransfers = {};
+  final Map<String, List<String>> _pendingSendPaths = {};
+  final Map<String, List<String>> _allSendPaths = {};
+  final Map<String, ItemSendProgress> _itemProgressByPath = {};
+  List<TransferHistoryEntry> _history = [];
+
+  PendingPairingPrompt? _pendingPairing;
+  PendingOfferPrompt? _pendingOffer;
+  String? _bannerMessage;
+
+  Timer? _pollTimer;
+  StreamSubscription<String>? _eventSub;
+
+  bool get initialized => _initialized;
+  bool get starting => _starting;
+  String? get startupError => _startupError;
+  String get engineVersion => _engineVersion;
+  rust_api.EngineStatusDto? get status => _status;
+  List<rust_api.DiscoveredDeviceDto> get discoveredDevices =>
+      List.unmodifiable(_discoveredDevices);
+  List<rust_api.PairedDeviceDto> get pairedDevices =>
+      List.unmodifiable(_pairedDevices);
+  List<SelectedMediaItem> get selectedMedia =>
+      List.unmodifiable(_selectedMedia);
+  List<ActiveTransfer> get activeTransfers =>
+      _activeTransfers.values.toList(growable: false);
+  ItemSendProgress? sendProgressForPath(String path) =>
+      _itemProgressByPath[path];
+  bool get hasActiveSend =>
+      _activeTransfers.values.any((t) => t.direction == 'send');
+  List<TransferHistoryEntry> get history => List.unmodifiable(_history);
+  PendingPairingPrompt? get pendingPairing => _pendingPairing;
+  PendingOfferPrompt? get pendingOffer => _pendingOffer;
+  String? get bannerMessage => _bannerMessage;
+  bool get autoAcceptTransfers => _autoAcceptTransfers;
+  ThemeMode get themeMode => _themeMode;
+  String get localeCode => _localeCode;
+  Locale? get locale => _localeCode == 'system' ? null : Locale(_localeCode);
+  bool get hasExternalStorageAccess => _hasExternalStorageAccess;
+  bool get isDraggingFiles => _isDraggingFiles;
+  int get dropEventCounter => _dropEventCounter;
+  Map<String, String> get androidPublicPaths =>
+      Map.unmodifiable(_androidPublicPaths);
+
+  int get selectedTotalBytes =>
+      _selectedMedia.fold(0, (sum, item) => sum + item.sizeBytes);
+
+  bool isDevicePaired(String deviceId) =>
+      _pairedDevices.any((d) => d.deviceId == deviceId);
+
+  void clearBanner() {
+    _bannerMessage = null;
+    notifyListeners();
+  }
+
+  /// Initializes Rust FFI, loads saved preferences, starts the TLS + mDNS engine,
+  /// and subscribes to real-time engine events.
+  Future<void> initialize() async {
+    if (_initialized || _starting) return;
+    _starting = true;
+    _startupError = null;
+    notifyListeners();
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _autoAcceptTransfers = prefs.getBool(_prefAutoAccept) ?? false;
+      _themeMode = _parseThemeMode(prefs.getString(_prefThemeMode));
+      _localeCode = prefs.getString(_prefLocaleCode) ?? 'system';
+      if (enableNativeBridge) {
+        await FileOpenerService.setMacOsWindowAppearance(
+          _themeModeToString(_themeMode),
+        );
+      }
+
+      if (enableNativeBridge) {
+        // Migrate any legacy SharedPreferences history into SQLite once.
+        final legacyHistory = prefs.getString(_prefHistory);
+        if (legacyHistory != null && legacyHistory.isNotEmpty) {
+          try {
+            final entries = TransferHistoryEntry.decodeList(legacyHistory);
+            for (final entry in entries.reversed) {
+              await _historyDb.insert(entry);
+            }
+          } catch (_) {}
+          await prefs.remove(_prefHistory);
+        }
+        _history = await _historyDb.list();
+      }
+
+      if (Platform.isAndroid) {
+        _hasExternalStorageAccess =
+            await AndroidStorageService.hasExternalStorageAccess();
+        _androidPublicPaths =
+            await AndroidStorageService.getPublicStoragePaths();
+      }
+      if (Platform.isMacOS && enableNativeBridge) {
+        _setupMacOsDropHandler();
+      }
+
+      if (!enableNativeBridge) {
+        _initialized = true;
+        _starting = false;
+        notifyListeners();
+        return;
+      }
+
+      await RustLib.init();
+      _engineVersion = rust_api.getEngineVersion();
+
+      final appSupport = await getApplicationSupportDirectory();
+      final storageDir = p.join(appSupport.path, 'shar-ing-state');
+
+      final defaultDownloads = await _resolveDefaultDownloadDir();
+      var downloadDir = prefs.getString(_prefDownloadDir) ?? defaultDownloads;
+      if (Platform.isAndroid &&
+          downloadDir.startsWith('/storage/') &&
+          !_hasExternalStorageAccess) {
+        downloadDir = defaultDownloads;
+      }
+      final defaultName = _defaultDeviceName();
+      final deviceName = prefs.getString(_prefDeviceName) ?? defaultName;
+      final platform = Platform.isMacOS
+          ? 'macos'
+          : Platform.isAndroid
+              ? 'android'
+              : Platform.operatingSystem;
+
+      _status = await rust_api.startEngine(
+        deviceName: deviceName,
+        platform: platform,
+        storageDir: storageDir,
+        downloadDir: downloadDir,
+        preferredPort: 49152,
+      );
+      await rust_api.setAutoAcceptTransfers(enabled: _autoAcceptTransfers);
+
+      _subscribeToEvents();
+      await refreshDevices();
+
+      int ticks = 0;
+      _pollTimer?.cancel();
+      _pollTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) {
+          ticks++;
+          // Periodically trigger an active mDNS re-query when no peers are visible yet.
+          if (_discoveredDevices.isEmpty && ticks % 5 == 0) {
+            rescanNetwork();
+          } else {
+            refreshDevices();
+          }
+        },
+      );
+
+      _initialized = true;
+    } catch (e) {
+      _startupError = e.toString();
+    } finally {
+      _starting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String> _resolveDefaultDownloadDir() async {
+    if (Platform.isMacOS) {
+      try {
+        final downloads = await getDownloadsDirectory();
+        if (downloads != null) {
+          final candidate = Directory(p.join(downloads.path, 'SHAR-ING'));
+          await candidate.create(recursive: true);
+          return candidate.path;
+        }
+      } catch (_) {
+        // Fallback to sandboxed app documents directory if Downloads is restricted.
+      }
+    }
+    final docs = await getApplicationDocumentsDirectory();
+    final fallback = Directory(p.join(docs.path, 'SHAR-ING'));
+    await fallback.create(recursive: true);
+    return fallback.path;
+  }
+
+  String _defaultDeviceName() {
+    final host = Platform.localHostname.replaceAll('.local', '').trim();
+    if (host.isNotEmpty) return host;
+    return Platform.isMacOS ? 'MacBook' : 'Android';
+  }
+
+  void _subscribeToEvents() {
+    _eventSub?.cancel();
+    _eventSub = rust_api.subscribeEngineEvents().listen(
+      _handleRawEvent,
+      onError: (Object err) {
+        _bannerMessage = 'Error en eventos del motor: $err';
+        notifyListeners();
+      },
+    );
+  }
+
+  void _handleRawEvent(String rawJson) {
+    try {
+      final map = jsonDecode(rawJson) as Map<String, dynamic>;
+      final kind = map['kind'] as String? ?? '';
+      switch (kind) {
+        case 'pairing_code_generated':
+          _pendingPairing = PendingPairingPrompt(
+            sessionId: map['session_id'] as String? ?? '',
+            peerDeviceId: map['peer_device_id'] as String? ?? '',
+            peerDeviceName: map['peer_device_name'] as String? ?? 'Dispositivo',
+            verificationCode: map['verification_code'] as String? ?? '',
+            isIncoming: map['is_incoming'] as bool? ?? false,
+          );
+          notifyListeners();
+          break;
+
+        case 'pairing_completed':
+          final accepted = map['accepted'] as bool? ?? false;
+          final name = map['device_name'] as String? ?? 'Dispositivo';
+          final reason = map['reason'] as String?;
+          _pendingPairing = null;
+          _bannerMessage = accepted
+              ? 'Emparejado correctamente con $name.'
+              : 'Emparejamiento rechazado (${reason ?? 'cancelado'}).';
+          refreshDevices();
+          notifyListeners();
+          break;
+
+        case 'device_unpaired':
+          final name = map['device_name'] as String? ?? 'Dispositivo';
+          _bannerMessage = '$name fue desemparejado.';
+          refreshDevices();
+          notifyListeners();
+          break;
+
+        case 'incoming_offer':
+          final itemsRaw = (map['items'] as List<dynamic>? ?? [])
+              .map(
+                (e) =>
+                    IncomingOfferItemInfo.fromJson(e as Map<String, dynamic>),
+              )
+              .toList();
+          _pendingOffer = PendingOfferPrompt(
+            transferId: map['transfer_id'] as String? ?? '',
+            senderDeviceId: map['sender_device_id'] as String? ?? '',
+            senderDeviceName:
+                map['sender_device_name'] as String? ?? 'Dispositivo',
+            items: itemsRaw,
+            totalBytes: (map['total_bytes'] as num?)?.toInt() ?? 0,
+          );
+          notifyListeners();
+          break;
+
+        case 'transfer_progress':
+          final transferId = map['transfer_id'] as String? ?? '';
+          final direction = map['direction'] as String? ?? 'send';
+          final fileName = map['file_name'] as String? ?? '';
+          final bytesTransferred =
+              (map['bytes_transferred'] as num?)?.toInt() ?? 0;
+          final totalBytes = (map['total_bytes'] as num?)?.toInt() ?? 0;
+          final speedBytesPerSec =
+              (map['speed_bytes_per_sec'] as num?)?.toInt() ?? 0;
+
+          _activeTransfers[transferId] = ActiveTransfer(
+            transferId: transferId,
+            direction: direction,
+            fileName: fileName,
+            bytesTransferred: bytesTransferred,
+            totalBytes: totalBytes,
+            speedBytesPerSec: speedBytesPerSec,
+          );
+
+          if (direction == 'send') {
+            _updatePerItemSendProgress(
+              transferId: transferId,
+              fileName: fileName,
+              bytesTransferred: bytesTransferred,
+              totalBytes: totalBytes,
+              speedBytesPerSec: speedBytesPerSec,
+            );
+          }
+          notifyListeners();
+          break;
+
+        case 'transfer_completed':
+          final transferId = map['transfer_id'] as String? ?? '';
+          _activeTransfers.remove(transferId);
+          final direction = map['direction'] as String? ?? 'send';
+          List<String> sentArchivePaths = const [];
+          if (direction == 'send') {
+            final remaining = _pendingSendPaths.remove(transferId);
+            if (remaining != null && remaining.isNotEmpty) {
+              final sentSet = remaining.toSet();
+              _selectedMedia
+                  .removeWhere((item) => sentSet.contains(item.path));
+              for (final path in remaining) {
+                _itemProgressByPath.remove(path);
+              }
+            }
+            sentArchivePaths = _allSendPaths.remove(transferId) ?? const [];
+          }
+          final peerName = map['peer_device_name'] as String? ?? 'Dispositivo';
+          final fileCount = (map['file_count'] as num?)?.toInt() ?? 0;
+          final totalBytes = (map['total_bytes'] as num?)?.toInt() ?? 0;
+          final verified = map['verified'] as bool? ?? false;
+          final savedPaths = (map['saved_paths'] as List<dynamic>? ?? [])
+              .map((e) => e.toString())
+              .toList();
+
+          if (direction == 'receive' && savedPaths.isNotEmpty) {
+            AndroidStorageService.scanMediaFiles(savedPaths);
+          }
+
+          final effectivePaths =
+              direction == 'receive' ? savedPaths : sentArchivePaths;
+          String? baseDir;
+          List<String> relativePaths = const [];
+          if (effectivePaths.isNotEmpty) {
+            baseDir = direction == 'receive'
+                ? (_status?.downloadDir ?? p.dirname(effectivePaths.first))
+                : p.dirname(effectivePaths.first);
+            relativePaths = effectivePaths.map((absPath) {
+              try {
+                return p.relative(absPath, from: baseDir);
+              } catch (_) {
+                return p.basename(absPath);
+              }
+            }).toList();
+          }
+
+          _recordHistory(
+            TransferHistoryEntry(
+              transferId: transferId,
+              direction: direction,
+              peerDeviceName: peerName,
+              fileCount: fileCount,
+              totalBytes: totalBytes,
+              verified: verified,
+              succeeded: true,
+              timestampMs: DateTime.now().millisecondsSinceEpoch,
+              baseDir: baseDir,
+              relativePaths: relativePaths,
+              savedPaths: effectivePaths,
+            ),
+          );
+          _bannerMessage = direction == 'receive'
+              ? 'Recibidos $fileCount archivo(s) de $peerName.'
+              : 'Enviados $fileCount archivo(s) a $peerName.';
+          notifyListeners();
+          break;
+
+        case 'transfer_failed':
+          final transferId = map['transfer_id'] as String? ?? '';
+          _activeTransfers.remove(transferId);
+          _allSendPaths.remove(transferId);
+          final failedPaths = _pendingSendPaths.remove(transferId);
+          if (failedPaths != null) {
+            for (final path in failedPaths) {
+              _itemProgressByPath.remove(path);
+            }
+          }
+          final direction = map['direction'] as String? ?? 'send';
+          final message = map['message'] as String? ?? 'Error desconocido';
+          _recordHistory(
+            TransferHistoryEntry(
+              transferId: transferId,
+              direction: direction,
+              peerDeviceName: 'Transferencia',
+              fileCount: 0,
+              totalBytes: 0,
+              verified: false,
+              succeeded: false,
+              timestampMs: DateTime.now().millisecondsSinceEpoch,
+              errorMessage: message,
+            ),
+          );
+          _bannerMessage = 'Transferencia detenida: $message';
+          notifyListeners();
+          break;
+      }
+    } catch (_) {
+      // Ignore malformed events
+    }
+  }
+
+  Future<void> _recordHistory(TransferHistoryEntry entry) async {
+    if (enableNativeBridge) {
+      await _historyDb.insert(entry);
+      _history = await _historyDb.list();
+    } else {
+      _history = [entry, ..._history];
+    }
+    notifyListeners();
+  }
+
+  Future<void> deleteHistoryEntry(int id) async {
+    if (enableNativeBridge) {
+      await _historyDb.deleteById(id);
+      _history = await _historyDb.list();
+    } else {
+      _history = _history.where((e) => e.id != id).toList();
+    }
+    notifyListeners();
+  }
+
+  Future<void> clearHistory() async {
+    if (enableNativeBridge) {
+      await _historyDb.clearAll();
+    }
+    _history = [];
+    _bannerMessage = 'Historial local limpiado.';
+    notifyListeners();
+  }
+
+  /// Resolves the current absolute path for a received file in history using its baseDir + relativePath.
+  String resolveHistoryFilePath(TransferHistoryEntry entry, int index) {
+    if (entry.baseDir != null &&
+        entry.baseDir!.isNotEmpty &&
+        index < entry.relativePaths.length) {
+      final rel = entry.relativePaths[index];
+      if (p.isAbsolute(rel)) return rel;
+      return p.normalize(p.join(entry.baseDir!, rel));
+    }
+    if (index < entry.savedPaths.length) {
+      return entry.savedPaths[index];
+    }
+    return '';
+  }
+
+  /// Returns a clean display relative path for a received file in history.
+  String displayRelativePath(TransferHistoryEntry entry, int index) {
+    if (index < entry.relativePaths.length &&
+        entry.relativePaths[index].isNotEmpty) {
+      return entry.relativePaths[index];
+    }
+    if (index < entry.savedPaths.length) {
+      return p.basename(entry.savedPaths[index]);
+    }
+    return '';
+  }
+
+  Future<bool> openHistoryFile(String path) async {
+    final ok = await FileOpenerService.openFile(path);
+    if (!ok) {
+      _bannerMessage =
+          'No se pudo abrir el archivo (puede haber sido movido o eliminado).';
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<bool> revealHistoryFile(String path) async {
+    final ok = await FileOpenerService.revealInFolder(path);
+    if (!ok) {
+      _bannerMessage =
+          'No se encontró el archivo en esa ubicación.';
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<bool> shareHistoryFile(String path) async {
+    final ok = await FileOpenerService.shareFile(path);
+    if (!ok) {
+      _bannerMessage =
+          'No se pudo compartir el archivo (puede haber sido movido o eliminado).';
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  /// Lets the user pick the new location of a moved received file and persists the updated path in SQLite.
+  Future<TransferHistoryEntry?> relocateHistoryFile(
+    TransferHistoryEntry entry,
+    int index,
+  ) async {
+    final picked = await openFile();
+    if (picked == null || picked.path.isEmpty) return null;
+
+    final newAbsPath = picked.path;
+    final count = entry.relativePaths.length > entry.savedPaths.length
+        ? entry.relativePaths.length
+        : entry.savedPaths.length;
+    final updatedSaved = List<String>.generate(
+      count,
+      (i) => i < entry.savedPaths.length
+          ? entry.savedPaths[i]
+          : resolveHistoryFilePath(entry, i),
+    );
+    updatedSaved[index] = newAbsPath;
+
+    final effectiveBase = entry.baseDir ?? p.dirname(newAbsPath);
+    final updatedRel = updatedSaved.map((absPath) {
+      try {
+        return p.relative(absPath, from: effectiveBase);
+      } catch (_) {
+        return absPath;
+      }
+    }).toList();
+
+    if (enableNativeBridge && entry.id != null) {
+      await _historyDb.updatePaths(
+        id: entry.id!,
+        baseDir: effectiveBase,
+        relativePaths: updatedRel,
+        savedPaths: updatedSaved,
+      );
+      _history = await _historyDb.list();
+    } else {
+      final updatedEntry = entry.copyWith(
+        baseDir: effectiveBase,
+        relativePaths: updatedRel,
+        savedPaths: updatedSaved,
+      );
+      _history = _history
+          .map((e) => e.transferId == entry.transferId ? updatedEntry : e)
+          .toList();
+    }
+
+    _bannerMessage = 'Nueva ubicación guardada en el historial.';
+    notifyListeners();
+
+    return _history.firstWhere(
+      (e) => e.id == entry.id && e.transferId == entry.transferId,
+      orElse: () => entry.copyWith(
+        baseDir: effectiveBase,
+        relativePaths: updatedRel,
+        savedPaths: updatedSaved,
+      ),
+    );
+  }
+
+  Future<void> refreshDevices() async {
+    if (!enableNativeBridge) return;
+    try {
+      _discoveredDevices = await rust_api.listDiscoveredDevices();
+      _pairedDevices = await rust_api.listPairedDevices();
+      notifyListeners();
+    } catch (_) {
+      // Engine may not be running yet
+    }
+  }
+
+  /// Actively re-announces this device and sends a fresh mDNS query on the LAN.
+  Future<void> rescanNetwork() async {
+    if (!enableNativeBridge) return;
+    try {
+      await rust_api.refreshDiscovery();
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      await refreshDevices();
+    } catch (_) {
+      await refreshDevices();
+    }
+  }
+
+  Future<void> pairWithDevice(rust_api.DiscoveredDeviceDto device) async {
+    try {
+      await rust_api.requestPairing(
+        ip: device.ipAddress,
+        port: device.port,
+        peerDeviceId: device.deviceId,
+        peerDeviceName: device.deviceName,
+        peerPlatform: device.platform,
+      );
+      await refreshDevices();
+    } catch (e) {
+      _pendingPairing = null;
+      _bannerMessage = 'Error al emparejar con ${device.deviceName}: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> respondToPairing(bool accept) async {
+    final prompt = _pendingPairing;
+    if (prompt == null) return;
+    _pendingPairing = null;
+    notifyListeners();
+    try {
+      await rust_api.respondToPairing(
+        sessionId: prompt.sessionId,
+        accept: accept,
+      );
+      await refreshDevices();
+    } catch (e) {
+      _bannerMessage = 'No se pudo completar el emparejamiento: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> unpairDevice(String deviceId) async {
+    try {
+      await rust_api.unpairDevice(deviceId: deviceId);
+      await refreshDevices();
+      _bannerMessage = 'Dispositivo desemparejado.';
+      notifyListeners();
+    } catch (e) {
+      _bannerMessage = 'Error al desemparejar: $e';
+      notifyListeners();
+    }
+  }
+
+  void _setupMacOsDropHandler() {
+    _dropChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'dragEntered':
+          if (!_isDraggingFiles) {
+            _isDraggingFiles = true;
+            notifyListeners();
+          }
+          break;
+        case 'dragExited':
+          if (_isDraggingFiles) {
+            _isDraggingFiles = false;
+            notifyListeners();
+          }
+          break;
+        case 'filesDropped':
+          _isDraggingFiles = false;
+          final raw = call.arguments as List<dynamic>? ?? const [];
+          final paths = raw.map((e) => e.toString()).toList();
+          await addDroppedFiles(paths);
+          break;
+      }
+    });
+  }
+
+  Future<void> addDroppedFiles(List<String> paths) async {
+    if (paths.isEmpty) {
+      notifyListeners();
+      return;
+    }
+    try {
+      final result = await _mediaPicker.validatePaths(paths);
+      int added = 0;
+      for (final item in result.items) {
+        if (!_selectedMedia.any((existing) => existing.path == item.path)) {
+          _selectedMedia.add(item);
+          added++;
+        }
+      }
+      if (added > 0) {
+        _dropEventCounter++;
+      }
+      final messages = <String>[];
+      if (added > 0) {
+        messages.add('Añadido(s) $added elemento(s) por arrastrar y soltar.');
+      }
+      if (result.warnings.isNotEmpty) {
+        messages.addAll(result.warnings);
+      }
+      if (messages.isNotEmpty) {
+        _bannerMessage = messages.join('\n');
+      }
+      notifyListeners();
+    } catch (e) {
+      _bannerMessage = 'Error al procesar archivos arrastrados: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> pickAnyFiles() async {
+    try {
+      final result = await _mediaPicker.pickAnyFiles();
+      _appendPickedResult(result);
+    } catch (e) {
+      _bannerMessage = 'Error al seleccionar archivos: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> pickDocuments() async {
+    try {
+      final result = await _mediaPicker.pickDocuments();
+      _appendPickedResult(result);
+    } catch (e) {
+      _bannerMessage = 'Error al seleccionar documentos: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> pickAudio() async {
+    try {
+      final result = await _mediaPicker.pickAudio();
+      _appendPickedResult(result);
+    } catch (e) {
+      _bannerMessage = 'Error al seleccionar audio: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> pickMedia({bool photosOnly = false, bool videosOnly = false}) async {
+    try {
+      final result = await _mediaPicker.pickMedia(
+        photosOnly: photosOnly,
+        videosOnly: videosOnly,
+      );
+      _appendPickedResult(result);
+    } catch (e) {
+      _bannerMessage = 'Error al seleccionar medios: $e';
+      notifyListeners();
+    }
+  }
+
+  void _appendPickedResult(MediaPickResult result) {
+    for (final item in result.items) {
+      if (!_selectedMedia.any((existing) => existing.path == item.path)) {
+        _selectedMedia.add(item);
+      }
+    }
+    if (result.warnings.isNotEmpty) {
+      _bannerMessage = result.warnings.join('\n');
+    }
+    notifyListeners();
+  }
+
+  void removeSelectedMedia(String path) {
+    _selectedMedia.removeWhere((item) => item.path == path);
+    notifyListeners();
+  }
+
+  void clearSelectedMedia() {
+    _selectedMedia.clear();
+    notifyListeners();
+  }
+
+  Future<void> sendSelectedMediaTo(rust_api.DiscoveredDeviceDto device) async {
+    if (_selectedMedia.isEmpty) {
+      _bannerMessage = 'Selecciona al menos una foto o vídeo primero.';
+      notifyListeners();
+      return;
+    }
+    if (!isDevicePaired(device.deviceId)) {
+      _bannerMessage =
+          'Debes emparejar con ${device.deviceName} antes de transferir archivos.';
+      notifyListeners();
+      return;
+    }
+    try {
+      final itemsToSend = List<SelectedMediaItem>.from(_selectedMedia);
+      final paths = itemsToSend.map((e) => e.path).toList();
+      final transferId = await rust_api.startSendFiles(
+        ip: device.ipAddress,
+        port: device.port,
+        peerDeviceId: device.deviceId,
+        filePaths: paths,
+      );
+      _pendingSendPaths[transferId] = List<String>.from(paths);
+      _allSendPaths[transferId] = List<String>.from(paths);
+      for (final item in itemsToSend) {
+        _itemProgressByPath[item.path] = ItemSendProgress(
+          transferId: transferId,
+          bytesTransferred: 0,
+          totalBytes: item.sizeBytes,
+          speedBytesPerSec: 0,
+          queued: true,
+        );
+      }
+      _activeTransfers[transferId] = ActiveTransfer(
+        transferId: transferId,
+        direction: 'send',
+        fileName: 'Esperando aceptación de ${device.deviceName}...',
+        bytesTransferred: 0,
+        totalBytes: selectedTotalBytes,
+        speedBytesPerSec: 0,
+      );
+      notifyListeners();
+    } catch (e) {
+      _bannerMessage = 'Error al iniciar envío: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> respondToOffer(bool accept) async {
+    final offer = _pendingOffer;
+    if (offer == null) return;
+    _pendingOffer = null;
+    if (accept) {
+      _activeTransfers[offer.transferId] = ActiveTransfer(
+        transferId: offer.transferId,
+        direction: 'receive',
+        fileName: offer.items.isNotEmpty ? offer.items.first.fileName : '',
+        bytesTransferred: 0,
+        totalBytes: offer.totalBytes,
+        speedBytesPerSec: 0,
+      );
+    }
+    notifyListeners();
+    try {
+      await rust_api.respondToOffer(
+        transferId: offer.transferId,
+        accept: accept,
+      );
+    } catch (e) {
+      _activeTransfers.remove(offer.transferId);
+      _bannerMessage = 'Error al responder a la transferencia: $e';
+      notifyListeners();
+    }
+  }
+
+  void _updatePerItemSendProgress({
+    required String transferId,
+    required String fileName,
+    required int bytesTransferred,
+    required int totalBytes,
+    required int speedBytesPerSec,
+  }) {
+    final orderedPaths = _pendingSendPaths[transferId];
+    if (orderedPaths == null || orderedPaths.isEmpty) return;
+
+    final currentIdx = orderedPaths.indexWhere(
+      (path) => p.basename(path) == fileName,
+    );
+    if (currentIdx == -1) return;
+
+    // Any earlier items in this sequential batch have already completed & passed SHA-256 ack:
+    // remove them from the selection list immediately.
+    if (currentIdx > 0) {
+      final completedPaths = orderedPaths.sublist(0, currentIdx);
+      final completedSet = completedPaths.toSet();
+      _selectedMedia.removeWhere((item) => completedSet.contains(item.path));
+      for (final path in completedPaths) {
+        _itemProgressByPath.remove(path);
+      }
+      orderedPaths.removeRange(0, currentIdx);
+    }
+
+    final currentPath = orderedPaths.first;
+    _itemProgressByPath[currentPath] = ItemSendProgress(
+      transferId: transferId,
+      bytesTransferred: bytesTransferred,
+      totalBytes: totalBytes,
+      speedBytesPerSec: speedBytesPerSec,
+      queued: false,
+      verifying: totalBytes > 0 && bytesTransferred >= totalBytes,
+    );
+  }
+
+  Future<void> cancelTransfer(String transferId) async {
+    await rust_api.cancelTransfer(transferId: transferId);
+    _activeTransfers.remove(transferId);
+    _allSendPaths.remove(transferId);
+    final cancelledPaths = _pendingSendPaths.remove(transferId);
+    if (cancelledPaths != null) {
+      for (final path in cancelledPaths) {
+        _itemProgressByPath.remove(path);
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> updateDeviceName(String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      if (enableNativeBridge) {
+        await rust_api.updateDeviceName(newName: trimmed);
+        _status = await rust_api.getEngineStatus();
+      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefDeviceName, trimmed);
+      _bannerMessage = 'Nombre actualizado a "$trimmed".';
+      notifyListeners();
+    } catch (e) {
+      _bannerMessage = 'No se pudo cambiar el nombre: $e';
+      notifyListeners();
+    }
+  }
+
+  static ThemeMode _parseThemeMode(String? raw) {
+    switch (raw) {
+      case 'light':
+        return ThemeMode.light;
+      case 'dark':
+        return ThemeMode.dark;
+      default:
+        return ThemeMode.system;
+    }
+  }
+
+  static String _themeModeToString(ThemeMode mode) => switch (mode) {
+    ThemeMode.light => 'light',
+    ThemeMode.dark => 'dark',
+    ThemeMode.system => 'system',
+  };
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    _themeMode = mode;
+    notifyListeners();
+    final value = _themeModeToString(mode);
+    if (enableNativeBridge) {
+      await FileOpenerService.setMacOsWindowAppearance(value);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefThemeMode, value);
+  }
+
+  Future<void> setLocaleCode(String code) async {
+    if (code != 'system' && code != 'es' && code != 'en') return;
+    _localeCode = code;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefLocaleCode, code);
+  }
+
+  Future<void> setAutoAcceptTransfers(bool enabled) async {
+    _autoAcceptTransfers = enabled;
+    notifyListeners();
+    try {
+      if (enableNativeBridge) {
+        await rust_api.setAutoAcceptTransfers(enabled: enabled);
+      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefAutoAccept, enabled);
+      _bannerMessage = enabled
+          ? 'Aceptación automática activada para dispositivos emparejados.'
+          : 'Se pedirá confirmación antes de recibir archivos.';
+      notifyListeners();
+    } catch (e) {
+      _bannerMessage = 'No se pudo cambiar la configuración: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshStoragePermission() async {
+    if (!Platform.isAndroid) return;
+    _hasExternalStorageAccess =
+        await AndroidStorageService.hasExternalStorageAccess();
+    _androidPublicPaths = await AndroidStorageService.getPublicStoragePaths();
+    notifyListeners();
+  }
+
+  Future<void> requestExternalStorageAccess() async {
+    if (!Platform.isAndroid) return;
+    await AndroidStorageService.requestExternalStorageAccess();
+  }
+
+  Future<void> setDownloadDirectory(String path) async {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return;
+
+    if (Platform.isAndroid && trimmed.startsWith('/storage/')) {
+      final hasAccess = await AndroidStorageService.hasExternalStorageAccess();
+      _hasExternalStorageAccess = hasAccess;
+      if (!hasAccess) {
+        _bannerMessage =
+            'Concede el permiso de almacenamiento externo para guardar en $trimmed.';
+        notifyListeners();
+        await AndroidStorageService.requestExternalStorageAccess();
+        return;
+      }
+    }
+
+    try {
+      if (enableNativeBridge) {
+        await rust_api.updateDownloadDir(path: trimmed);
+        _status = await rust_api.getEngineStatus();
+      }
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefDownloadDir, trimmed);
+      _bannerMessage = 'Carpeta de destino actualizada a $trimmed.';
+      notifyListeners();
+    } catch (e) {
+      _bannerMessage = 'No se pudo cambiar la carpeta de destino: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> chooseDownloadDirectory() async {
+    if (Platform.isAndroid) {
+      final hasAccess = await AndroidStorageService.hasExternalStorageAccess();
+      _hasExternalStorageAccess = hasAccess;
+      if (!hasAccess) {
+        _bannerMessage =
+            'Primero activa el acceso a almacenamiento externo en Ajustes del sistema.';
+        notifyListeners();
+        await AndroidStorageService.requestExternalStorageAccess();
+        return;
+      }
+    }
+    final chosen = await _mediaPicker.pickDestinationDirectory(
+      initialDirectory: _status?.downloadDir,
+    );
+    if (chosen == null || chosen.isEmpty) return;
+    await setDownloadDirectory(chosen);
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    _eventSub?.cancel();
+    if (enableNativeBridge) {
+      rust_api.stopEngine();
+      _historyDb.close();
+    }
+    super.dispose();
+  }
+}
