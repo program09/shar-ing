@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Allows SHAR-ING to perform taps, swipes, and navigation actions when you remotely control your phone from your paired Mac.</string>
+</resources>

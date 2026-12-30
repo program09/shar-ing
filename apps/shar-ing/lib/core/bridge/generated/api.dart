@@ -113,6 +113,70 @@ Future<String> startSendFiles({
 Future<bool> cancelTransfer({required String transferId}) =>
     RustLib.instance.api.crateApiCancelTransfer(transferId: transferId);
 
+/// Starts a screen mirroring client session from macOS to a paired Android peer,
+/// streaming JPEG frames directly to Flutter via `frame_sink`.
+Stream<Uint8List> startMirrorSession({
+  required String ip,
+  required int port,
+  required String peerDeviceId,
+  required String sessionId,
+  required int maxWidth,
+  required int fps,
+  required int quality,
+}) => RustLib.instance.api.crateApiStartMirrorSession(
+  ip: ip,
+  port: port,
+  peerDeviceId: peerDeviceId,
+  sessionId: sessionId,
+  maxWidth: maxWidth,
+  fps: fps,
+  quality: quality,
+);
+
+/// Responds to an incoming screen mirror request on Android after MediaProjection consent.
+Future<void> respondToMirror({
+  required String sessionId,
+  required bool accept,
+  required int width,
+  required int height,
+}) => RustLib.instance.api.crateApiRespondToMirror(
+  sessionId: sessionId,
+  accept: accept,
+  width: width,
+  height: height,
+);
+
+/// Pushes a captured JPEG screen frame from Android into the active TLS mirror stream.
+bool pushMirrorFrame({
+  required String sessionId,
+  required List<int> jpegBytes,
+}) => RustLib.instance.api.crateApiPushMirrorFrame(
+  sessionId: sessionId,
+  jpegBytes: jpegBytes,
+);
+
+/// Pushes a captured PCM audio chunk from Android into the active TLS mirror stream.
+bool pushMirrorAudio({
+  required String sessionId,
+  required List<int> pcmBytes,
+}) => RustLib.instance.api.crateApiPushMirrorAudio(
+  sessionId: sessionId,
+  pcmBytes: pcmBytes,
+);
+
+/// Sends a JSON-encoded RemoteAction (tap, swipe, global_action) from macOS to Android.
+Future<void> sendRemoteInput({
+  required String sessionId,
+  required String actionJson,
+}) => RustLib.instance.api.crateApiSendRemoteInput(
+  sessionId: sessionId,
+  actionJson: actionJson,
+);
+
+/// Stops an active screen mirror session on either device.
+Future<void> stopMirrorSession({required String sessionId}) =>
+    RustLib.instance.api.crateApiStopMirrorSession(sessionId: sessionId);
+
 /// Streams real-time JSON-encoded EngineEvents (pairing codes, incoming offers, progress, completion)
 /// from Rust to Flutter.
 Stream<String> subscribeEngineEvents() =>

@@ -23,6 +23,7 @@ class AppStrings {
   String get anyFile => _t('Cualquier archivo', 'Any file');
   String get documents => _t('Documentos', 'Documents');
   String get audio => _t('Audio', 'Audio');
+  String get screenMirror => _t('Pantalla', 'Screen');
   String get transfers => _t('Transferencias', 'Transfers');
   String get settings => _t('Ajustes', 'Settings');
   String get localNetwork => _t('Red local', 'Local network');
@@ -249,6 +250,72 @@ class AppStrings {
   String get unpair => _t('Desemparejar', 'Unpair');
   String get privacyTitle =>
       _t('Privacidad y seguridad', 'Privacy & security');
+  String get connectScreen => _t('Ver pantalla', 'Connect screen');
+  String get disconnectScreen => _t('Detener', 'Disconnect');
+  String get popOutWindow => _t('Ventana flotante', 'Pop out');
+  String get dockBackWindow => _t('Volver a integrar', 'Dock back');
+  String get floatingWindowActiveTitle => _t(
+        'Pantalla abierta en ventana independiente',
+        'Screen open in independent window',
+      );
+  String get floatingWindowActiveBody => _t(
+        'Puedes mover, redimensionar o fijar la ventana del móvil encima de otras apps. Ciérrala o pulsa "Volver a integrar" para verla aquí.',
+        'You can move, resize, or pin the phone window above other apps. Close it or click "Dock back" to view it here.',
+      );
+  String get connectingScreen =>
+      _t('Esperando permiso en Android...', 'Waiting for permission on Android...');
+  String get screenMirrorEmptyTitle => _t(
+        'Visualiza y controla tu Android desde el Mac',
+        'View and control your Android from your Mac',
+      );
+  String get screenMirrorEmptyBody => _t(
+        'Selecciona tu teléfono emparejado y pulsa "Ver pantalla". Podrás hacer clic, deslizar, hacer scroll y usar los botones de navegación sin cables ni ADB.',
+        'Select your paired phone and click "Connect screen". You can tap, swipe, scroll, and use navigation buttons wirelessly without ADB.',
+      );
+  String get backAction => _t('Atrás', 'Back');
+  String get homeAction => _t('Inicio', 'Home');
+  String get recentsAction => _t('Recientes', 'Recents');
+  String get notificationsAction => _t('Notificaciones', 'Notifications');
+  String get lockAction => _t('Bloquear', 'Lock');
+  String get enableAudioAction =>
+      _t('Recibir audio del teléfono', 'Receive phone audio');
+  String get muteAudioAction => _t('Silenciar audio', 'Mute audio');
+  String get audioConfirmTitle =>
+      _t('¿Recibir audio del teléfono?', 'Receive phone audio?');
+  String audioConfirmBody(String peer) => _t(
+        'El audio multimedia de $peer (videos, música y apps) se reproducirá en tu Mac. Si es la primera vez, Android puede pedir permiso de audio.',
+        'Media audio from $peer (videos, music, and apps) will play on your Mac. If this is the first time, Android may ask for audio permission.',
+      );
+  String get enableAudioButton => _t('Activar audio', 'Enable audio');
+  String get dimPhoneScreenAction =>
+      _t('Atenuar pantalla física del teléfono', 'Dim physical phone screen');
+  String get restorePhoneScreenAction =>
+      _t('Restaurar brillo del teléfono', 'Restore phone brightness');
+  String get incomingMirrorTitle =>
+      _t('Solicitud para ver pantalla', 'Screen mirror request');
+  String incomingMirrorBody(String peer) => _t(
+        '$peer quiere ver y controlar la pantalla de este teléfono en tiempo real. A continuación Android pedirá tu permiso para compartir pantalla.',
+        '$peer wants to view and control this phone screen in real time. Android will next ask for your permission to share the screen.',
+      );
+  String get allow => _t('Permitir', 'Allow');
+  String get remoteControlSection =>
+      _t('Control remoto desde Mac', 'Remote control from Mac');
+  String get accessibilityActive => _t(
+        'Control táctil remoto activo',
+        'Remote touch control active',
+      );
+  String get accessibilityRequired => _t(
+        'Permiso de accesibilidad requerido para controlar',
+        'Accessibility permission required for remote control',
+      );
+  String get accessibilityActiveDesc => _t(
+        'Tu Mac puede enviar toques, desplazamientos y botones de navegación cuando compartas pantalla.',
+        'Your Mac can send taps, swipes, and navigation actions while screen sharing.',
+      );
+  String get accessibilityRequiredDesc => _t(
+        'Activa "SHAR-ING Remote Control" en Accesibilidad para poder hacer clic y deslizar desde el Mac.',
+        'Enable "SHAR-ING Remote Control" in Accessibility so your Mac can tap and swipe.',
+      );
   String get privacyBullets => _t(
         '• Transferencias 100% locales en tu Wi-Fi, sin nube ni cuentas.\n'
             '• Conexión cifrada con verificación explícita mediante código de 6 dígitos.\n'

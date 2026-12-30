@@ -8,14 +8,15 @@ use std::time::Duration;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
 use crate::error::{SharingError, SharingResult};
 use crate::protocol::{
-    read_control_message, validate_transfer_offer, write_control_message, ControlMessage,
-    MediaOfferItem, PROTOCOL_VERSION,
+    read_control_message, read_next_frame, validate_transfer_offer, write_audio_frame,
+    write_control_message, write_video_frame, ControlMessage, IncomingFrame, MediaOfferItem,
+    RemoteAction, PROTOCOL_VERSION,
 };
 use crate::security::{
     build_pairing_client_config, build_pinned_client_config, derive_pairing_code, now_unix_secs,
@@ -84,6 +85,34 @@ pub enum EngineEvent {
         code: String,
         message: String,
     },
+    IncomingMirrorRequest {
+        session_id: String,
+        requester_device_id: String,
+        requester_device_name: String,
+        max_width: u32,
+        fps: u8,
+        quality: u8,
+    },
+    MirrorSessionStarted {
+        session_id: String,
+        width: u32,
+        height: u32,
+    },
+    MirrorSessionEnded {
+        session_id: String,
+        reason: Option<String>,
+    },
+    RemoteInputReceived {
+        session_id: String,
+        action: RemoteAction,
+    },
+}
+
+/// Outgoing media packet pushed from Android into an active TLS mirror session.
+#[derive(Debug, Clone)]
+pub enum MirrorMediaPacket {
+    Video(Vec<u8>),
+    Audio(Vec<u8>),
 }
 
 /// Shared state for the TLS server, pending user confirmations, and active transfer cancellations.
@@ -94,6 +123,9 @@ pub struct TransportEngine {
     pub event_tx: broadcast::Sender<EngineEvent>,
     pending_pairings: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pending_offers: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pending_mirror_requests: Arc<Mutex<HashMap<String, oneshot::Sender<Option<(u32, u32)>>>>>,
+    mirror_frame_senders: Arc<Mutex<HashMap<String, mpsc::Sender<MirrorMediaPacket>>>>,
+    mirror_input_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<ControlMessage>>>>,
     active_cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     listen_port: Arc<RwLock<u16>>,
     auto_accept_transfers: Arc<AtomicBool>,
@@ -113,6 +145,9 @@ impl TransportEngine {
             event_tx,
             pending_pairings: Arc::new(Mutex::new(HashMap::new())),
             pending_offers: Arc::new(Mutex::new(HashMap::new())),
+            pending_mirror_requests: Arc::new(Mutex::new(HashMap::new())),
+            mirror_frame_senders: Arc::new(Mutex::new(HashMap::new())),
+            mirror_input_senders: Arc::new(Mutex::new(HashMap::new())),
             active_cancellations: Arc::new(Mutex::new(HashMap::new())),
             listen_port: Arc::new(RwLock::new(0)),
             auto_accept_transfers: Arc::new(AtomicBool::new(false)),
@@ -235,6 +270,79 @@ impl TransportEngine {
             }
         }
         false
+    }
+
+    /// Responds to an incoming screen mirror request on Android after MediaProjection consent.
+    pub fn respond_to_mirror(
+        &self,
+        session_id: &str,
+        accept: bool,
+        width: u32,
+        height: u32,
+    ) -> SharingResult<()> {
+        let tx = self
+            .pending_mirror_requests
+            .lock()
+            .map_err(|_| SharingError::Internal("Mirror map lock poisoned".into()))?
+            .remove(session_id)
+            .ok_or_else(|| {
+                SharingError::InvalidInput(format!("No pending mirror session {session_id}"))
+            })?;
+        let _ = tx.send(if accept { Some((width, height)) } else { None });
+        Ok(())
+    }
+
+    /// Pushes a compressed JPEG screen frame from Android into an active mirror session.
+    /// Drops the frame non-blockingly if the network buffer is full to keep latency low.
+    pub fn push_mirror_frame(&self, session_id: &str, jpeg_bytes: Vec<u8>) -> bool {
+        if let Ok(map) = self.mirror_frame_senders.lock() {
+            if let Some(tx) = map.get(session_id) {
+                return tx.try_send(MirrorMediaPacket::Video(jpeg_bytes)).is_ok();
+            }
+        }
+        false
+    }
+
+    /// Pushes a raw PCM audio chunk from Android into an active mirror session.
+    pub fn push_mirror_audio(&self, session_id: &str, pcm_bytes: Vec<u8>) -> bool {
+        if let Ok(map) = self.mirror_frame_senders.lock() {
+            if let Some(tx) = map.get(session_id) {
+                return tx.try_send(MirrorMediaPacket::Audio(pcm_bytes)).is_ok();
+            }
+        }
+        false
+    }
+
+    /// Sends a remote touch/swipe/global action from macOS to Android during a mirror session.
+    pub fn send_remote_input(&self, session_id: &str, action: RemoteAction) -> SharingResult<()> {
+        let tx = self
+            .mirror_input_senders
+            .lock()
+            .map_err(|_| SharingError::Internal("Mirror input lock poisoned".into()))?
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                SharingError::InvalidInput(format!("No active mirror session {session_id}"))
+            })?;
+        tx.send(ControlMessage::RemoteInputEvent {
+            session_id: session_id.to_string(),
+            action,
+        })
+        .map_err(|_| SharingError::Network("Mirror session closed".into()))
+    }
+
+    /// Stops an active screen mirror session on either side (Mac or Android).
+    pub fn stop_mirror_session(&self, session_id: &str) {
+        if let Ok(mut map) = self.mirror_input_senders.lock() {
+            if let Some(tx) = map.remove(session_id) {
+                let _ = tx.send(ControlMessage::ScreenMirrorStop {
+                    session_id: session_id.to_string(),
+                });
+            }
+        }
+        if let Ok(mut map) = self.mirror_frame_senders.lock() {
+            map.remove(session_id);
+        }
     }
 
     async fn handle_incoming_connection(
@@ -410,18 +518,48 @@ impl TransportEngine {
                 )
                 .await?;
 
-                // Expect MediaTransferOffer next.
-                let offer_msg = read_control_message(&mut stream).await?;
+                // Expect either MediaTransferOffer or ScreenMirrorRequest next.
+                let next_msg = read_control_message(&mut stream).await?;
+                if let ControlMessage::ScreenMirrorRequest {
+                    session_id,
+                    requester_device_id,
+                    requester_device_name,
+                    max_width,
+                    fps,
+                    quality,
+                } = next_msg
+                {
+                    return self
+                        .handle_incoming_mirror(
+                            stream,
+                            session_id,
+                            if requester_device_id.is_empty() {
+                                device_id
+                            } else {
+                                requester_device_id
+                            },
+                            if requester_device_name.is_empty() {
+                                device_name
+                            } else {
+                                requester_device_name
+                            },
+                            max_width,
+                            fps,
+                            quality,
+                        )
+                        .await;
+                }
+
                 let ControlMessage::MediaTransferOffer {
                     transfer_id,
                     sender_device_id,
                     sender_device_name,
                     items,
                     total_bytes,
-                } = offer_msg
+                } = next_msg
                 else {
                     return Err(SharingError::Protocol(
-                        "Expected MediaTransferOffer after Hello".into(),
+                        "Expected MediaTransferOffer or ScreenMirrorRequest after Hello".into(),
                     ));
                 };
 
@@ -702,6 +840,313 @@ impl TransportEngine {
                 "Unexpected pairing response: {other:?}"
             ))),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_incoming_mirror(
+        &self,
+        mut stream: tokio_rustls::server::TlsStream<TcpStream>,
+        session_id: String,
+        requester_device_id: String,
+        requester_device_name: String,
+        max_width: u32,
+        fps: u8,
+        quality: u8,
+    ) -> SharingResult<()> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending_mirror_requests.lock() {
+            map.insert(session_id.clone(), tx);
+        }
+
+        let _ = self.event_tx.send(EngineEvent::IncomingMirrorRequest {
+            session_id: session_id.clone(),
+            requester_device_id,
+            requester_device_name,
+            max_width,
+            fps,
+            quality,
+        });
+
+        let decision = tokio::time::timeout(OFFER_CONFIRM_TIMEOUT, rx).await;
+        if let Ok(mut map) = self.pending_mirror_requests.lock() {
+            map.remove(&session_id);
+        }
+
+        let Some((width, height)) = (match decision {
+            Ok(Ok(Some(dims))) => Some(dims),
+            _ => None,
+        }) else {
+            let reason = if decision.is_err() {
+                "Mirror request timed out".to_string()
+            } else {
+                "Rejected by user".to_string()
+            };
+            let _ = write_control_message(
+                &mut stream,
+                &ControlMessage::ScreenMirrorReject {
+                    session_id: session_id.clone(),
+                    reason: Some(reason.clone()),
+                },
+            )
+            .await;
+            let _ = self.event_tx.send(EngineEvent::MirrorSessionEnded {
+                session_id,
+                reason: Some(reason),
+            });
+            return Ok(());
+        };
+
+        write_control_message(
+            &mut stream,
+            &ControlMessage::ScreenMirrorAccept {
+                session_id: session_id.clone(),
+                width,
+                height,
+            },
+        )
+        .await?;
+
+        let (frame_tx, mut frame_rx) = mpsc::channel::<MirrorMediaPacket>(8);
+        if let Ok(mut map) = self.mirror_frame_senders.lock() {
+            map.insert(session_id.clone(), frame_tx);
+        }
+
+        let _ = self.event_tx.send(EngineEvent::MirrorSessionStarted {
+            session_id: session_id.clone(),
+            width,
+            height,
+        });
+
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let event_tx = self.event_tx.clone();
+        let read_session_id = session_id.clone();
+
+        let read_task = tokio::spawn(async move {
+            loop {
+                match read_next_frame(&mut reader).await {
+                    Ok(IncomingFrame::Control(ControlMessage::RemoteInputEvent {
+                        action,
+                        ..
+                    })) => {
+                        let _ = event_tx.send(EngineEvent::RemoteInputReceived {
+                            session_id: read_session_id.clone(),
+                            action,
+                        });
+                    }
+                    Ok(IncomingFrame::Control(ControlMessage::ScreenMirrorStop { .. })) => {
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let write_session_id = session_id.clone();
+        let write_task = tokio::spawn(async move {
+            while let Some(packet) = frame_rx.recv().await {
+                let res = match packet {
+                    MirrorMediaPacket::Video(jpeg) => write_video_frame(&mut writer, &jpeg).await,
+                    MirrorMediaPacket::Audio(pcm) => write_audio_frame(&mut writer, &pcm).await,
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+            let _ = write_control_message(
+                &mut writer,
+                &ControlMessage::ScreenMirrorStop {
+                    session_id: write_session_id,
+                },
+            )
+            .await;
+        });
+
+        tokio::select! {
+            _ = read_task => {},
+            _ = write_task => {},
+        }
+
+        if let Ok(mut map) = self.mirror_frame_senders.lock() {
+            map.remove(&session_id);
+        }
+        let _ = self.event_tx.send(EngineEvent::MirrorSessionEnded {
+            session_id,
+            reason: None,
+        });
+        Ok(())
+    }
+
+    /// Connects from macOS to a paired Android device and streams live screen frames
+    /// to `on_frame` while allowing concurrent remote touch/navigation inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_mirror_client<F>(
+        &self,
+        addr: SocketAddr,
+        peer_device_id: &str,
+        session_id: String,
+        max_width: u32,
+        fps: u8,
+        quality: u8,
+        mut on_frame: F,
+    ) -> SharingResult<()>
+    where
+        F: FnMut(Vec<u8>) -> bool + Send + 'static,
+    {
+        let paired = self
+            .paired_store
+            .get(peer_device_id)
+            .ok_or_else(|| SharingError::NotPaired(peer_device_id.to_string()))?;
+
+        let local_id = self
+            .identity
+            .read()
+            .map_err(|_| SharingError::Internal("Identity lock poisoned".into()))?
+            .clone();
+
+        let tls_config = build_pinned_client_config(paired.cert_fingerprint.clone());
+        let connector = TlsConnector::from(tls_config);
+        let tcp = TcpStream::connect(addr)
+            .await
+            .map_err(|e| SharingError::Network(format!("Failed to connect to {addr}: {e}")))?;
+        let server_name = ServerName::try_from("shar-ing.local")
+            .map_err(|e| SharingError::Tls(format!("Invalid SNI: {e}")))?;
+        let mut tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| SharingError::Tls(format!("TLS handshake failed: {e}")))?;
+
+        write_control_message(
+            &mut tls,
+            &ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                device_id: local_id.device_id.clone(),
+                device_name: local_id.device_name.clone(),
+                platform: local_id.platform.clone(),
+                cert_fingerprint: local_id.cert_fingerprint.clone(),
+            },
+        )
+        .await?;
+
+        match read_control_message(&mut tls).await? {
+            ControlMessage::DeviceInfo { .. } => {}
+            ControlMessage::Error { code, message } => {
+                if code == "NOT_PAIRED" {
+                    let _ = self.paired_store.remove(&paired.device_id);
+                    let _ = self.event_tx.send(EngineEvent::DeviceUnpaired {
+                        device_id: paired.device_id.clone(),
+                        device_name: paired.device_name.clone(),
+                    });
+                    return Err(SharingError::NotPaired(message));
+                }
+                return Err(SharingError::Protocol(format!("{code}: {message}")));
+            }
+            other => {
+                return Err(SharingError::Protocol(format!(
+                    "Expected DeviceInfo, got {other:?}"
+                )));
+            }
+        }
+
+        write_control_message(
+            &mut tls,
+            &ControlMessage::ScreenMirrorRequest {
+                session_id: session_id.clone(),
+                requester_device_id: local_id.device_id,
+                requester_device_name: local_id.device_name,
+                max_width,
+                fps,
+                quality,
+            },
+        )
+        .await?;
+
+        let (width, height) = match tokio::time::timeout(
+            OFFER_CONFIRM_TIMEOUT,
+            read_control_message(&mut tls),
+        )
+        .await
+        .map_err(|_| SharingError::TransferRejected("Mirror request timed out".into()))??
+        {
+            ControlMessage::ScreenMirrorAccept { width, height, .. } => (width, height),
+            ControlMessage::ScreenMirrorReject { reason, .. } => {
+                return Err(SharingError::TransferRejected(
+                    reason.unwrap_or_else(|| "Rejected by user".into()),
+                ));
+            }
+            ControlMessage::Error { message, .. } => {
+                return Err(SharingError::Protocol(message));
+            }
+            other => {
+                return Err(SharingError::Protocol(format!(
+                    "Unexpected mirror response: {other:?}"
+                )));
+            }
+        };
+
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        if let Ok(mut map) = self.mirror_input_senders.lock() {
+            map.insert(session_id.clone(), input_tx);
+        }
+
+        let _ = self.event_tx.send(EngineEvent::MirrorSessionStarted {
+            session_id: session_id.clone(),
+            width,
+            height,
+        });
+
+        let (mut reader, mut writer) = tokio::io::split(tls);
+
+        let write_task = tokio::spawn(async move {
+            while let Some(msg) = input_rx.recv().await {
+                let is_stop = matches!(msg, ControlMessage::ScreenMirrorStop { .. });
+                if write_control_message(&mut writer, &msg).await.is_err() || is_stop {
+                    break;
+                }
+            }
+        });
+
+        let read_task = tokio::spawn(async move {
+            loop {
+                match read_next_frame(&mut reader).await {
+                    Ok(IncomingFrame::VideoFrame(jpeg)) => {
+                        let mut packet = Vec::with_capacity(jpeg.len() + 1);
+                        packet.push(0x01);
+                        packet.extend_from_slice(&jpeg);
+                        if !on_frame(packet) {
+                            break;
+                        }
+                    }
+                    Ok(IncomingFrame::AudioFrame(pcm)) => {
+                        let mut packet = Vec::with_capacity(pcm.len() + 1);
+                        packet.push(0x02);
+                        packet.extend_from_slice(&pcm);
+                        if !on_frame(packet) {
+                            break;
+                        }
+                    }
+                    Ok(IncomingFrame::Control(ControlMessage::ScreenMirrorStop { .. })) => {
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        tokio::select! {
+            _ = read_task => {},
+            _ = write_task => {},
+        }
+
+        if let Ok(mut map) = self.mirror_input_senders.lock() {
+            map.remove(&session_id);
+        }
+        let _ = self.event_tx.send(EngineEvent::MirrorSessionEnded {
+            session_id,
+            reason: None,
+        });
+        Ok(())
     }
 
     /// Best-effort notification to a paired peer that we have unpaired it.

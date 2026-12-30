@@ -286,6 +286,11 @@ where
                     "Unexpected control message mid-stream: {other:?}"
                 )));
             }
+            IncomingFrame::VideoFrame(_) | IncomingFrame::AudioFrame(_) => {
+                return Err(SharingError::Protocol(
+                    "Unexpected media stream frame during file transfer".into(),
+                ));
+            }
         }
     }
 

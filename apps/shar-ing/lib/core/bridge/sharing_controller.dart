@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../features/media_gallery/media_picker_service.dart';
+import '../../features/screen_mirror/android_mirror_service.dart';
 import '../storage/android_storage_service.dart';
 import '../storage/file_opener_service.dart';
 import '../storage/history_database.dart';
@@ -38,6 +39,8 @@ class SharingController extends ChangeNotifier {
   static const _prefLocaleCode = 'sharing_locale_code';
   static const MethodChannel _dropChannel =
       MethodChannel('dev.sharing.shar_ing/drop');
+  static const MethodChannel _mirrorWindowChannel =
+      MethodChannel('dev.sharing.shar_ing/mirror_window');
 
   bool _initialized = false;
   bool _starting = false;
@@ -63,10 +66,26 @@ class SharingController extends ChangeNotifier {
 
   PendingPairingPrompt? _pendingPairing;
   PendingOfferPrompt? _pendingOffer;
+  PendingMirrorPrompt? _pendingMirror;
   String? _bannerMessage;
+
+  String? _activeMirrorSessionId;
+  String? _activeMirrorDeviceName;
+  bool _mirrorConnecting = false;
+  bool _isMirrorDetached = false;
+  bool _mirrorAudioEnabled = false;
+  bool _mirrorScreenDimmed = false;
+  int _mirrorWidth = 540;
+  int _mirrorHeight = 1170;
+  bool _isAccessibilityEnabled = false;
+  final ValueNotifier<Uint8List?> mirrorFrameNotifier =
+      ValueNotifier<Uint8List?>(null);
 
   Timer? _pollTimer;
   StreamSubscription<String>? _eventSub;
+  StreamSubscription<Uint8List>? _mirrorClientFrameSub;
+  StreamSubscription<Uint8List>? _androidCaptureFrameSub;
+  StreamSubscription<Uint8List>? _androidAudioSub;
 
   bool get initialized => _initialized;
   bool get starting => _starting;
@@ -88,7 +107,20 @@ class SharingController extends ChangeNotifier {
   List<TransferHistoryEntry> get history => List.unmodifiable(_history);
   PendingPairingPrompt? get pendingPairing => _pendingPairing;
   PendingOfferPrompt? get pendingOffer => _pendingOffer;
+  PendingMirrorPrompt? get pendingMirror => _pendingMirror;
   String? get bannerMessage => _bannerMessage;
+  bool get isMirrorActive =>
+      _activeMirrorSessionId != null && !_mirrorConnecting;
+  bool get isMirrorConnecting => _mirrorConnecting;
+  bool get isMirrorDetached => _isMirrorDetached;
+  bool get mirrorAudioEnabled => _mirrorAudioEnabled;
+  bool get mirrorScreenDimmed => _mirrorScreenDimmed;
+  String get activeMirrorDeviceName => _activeMirrorDeviceName ?? 'Android';
+  double get mirrorAspectRatio =>
+      (_mirrorWidth > 0 && _mirrorHeight > 0)
+          ? (_mirrorWidth / _mirrorHeight).clamp(0.35, 2.2)
+          : (9.0 / 19.5);
+  bool get isAccessibilityEnabled => _isAccessibilityEnabled;
   bool get autoAcceptTransfers => _autoAcceptTransfers;
   ThemeMode get themeMode => _themeMode;
   String get localeCode => _localeCode;
@@ -149,9 +181,12 @@ class SharingController extends ChangeNotifier {
             await AndroidStorageService.hasExternalStorageAccess();
         _androidPublicPaths =
             await AndroidStorageService.getPublicStoragePaths();
+        _isAccessibilityEnabled =
+            await AndroidMirrorService.isAccessibilityEnabled();
       }
       if (Platform.isMacOS && enableNativeBridge) {
         _setupMacOsDropHandler();
+        _setupMacOsMirrorWindowHandler();
       }
 
       if (!enableNativeBridge) {
@@ -239,7 +274,11 @@ class SharingController extends ChangeNotifier {
 
   String _defaultDeviceName() {
     final host = Platform.localHostname.replaceAll('.local', '').trim();
-    if (host.isNotEmpty) return host;
+    if (host.isNotEmpty &&
+        host.toLowerCase() != 'localhost' &&
+        host != '127.0.0.1') {
+      return host;
+    }
     return Platform.isMacOS ? 'MacBook' : 'Android';
   }
 
@@ -432,6 +471,49 @@ class SharingController extends ChangeNotifier {
           );
           _bannerMessage = 'Transferencia detenida: $message';
           notifyListeners();
+          break;
+
+        case 'incoming_mirror_request':
+          _pendingMirror = PendingMirrorPrompt(
+            sessionId: map['session_id'] as String? ?? '',
+            requesterDeviceId: map['requester_device_id'] as String? ?? '',
+            requesterDeviceName:
+                map['requester_device_name'] as String? ?? 'Mac',
+            maxWidth: (map['max_width'] as num?)?.toInt() ?? 540,
+            fps: (map['fps'] as num?)?.toInt() ?? 15,
+            quality: (map['quality'] as num?)?.toInt() ?? 65,
+          );
+          notifyListeners();
+          break;
+
+        case 'mirror_session_started':
+          _activeMirrorSessionId = map['session_id'] as String? ?? '';
+          _mirrorWidth = (map['width'] as num?)?.toInt() ?? 540;
+          _mirrorHeight = (map['height'] as num?)?.toInt() ?? 1170;
+          _mirrorConnecting = false;
+          notifyListeners();
+          break;
+
+        case 'mirror_session_ended':
+          final reason = map['reason'] as String?;
+          _cleanupMirrorState();
+          if (reason != null && reason.isNotEmpty) {
+            _bannerMessage = reason;
+          }
+          notifyListeners();
+          break;
+
+        case 'remote_input_received':
+          final action = map['action'] as Map<String, dynamic>?;
+          if (action != null && Platform.isAndroid) {
+            AndroidMirrorService.performRemoteAction(action).then((ok) {
+              if (!ok && !_isAccessibilityEnabled) {
+                _bannerMessage =
+                    'Activa "SHAR-ING Remote Control" en Ajustes → Accesibilidad para controlar la pantalla.';
+                notifyListeners();
+              }
+            });
+          }
           break;
       }
     } catch (_) {
@@ -979,7 +1061,323 @@ class SharingController extends ChangeNotifier {
     _hasExternalStorageAccess =
         await AndroidStorageService.hasExternalStorageAccess();
     _androidPublicPaths = await AndroidStorageService.getPublicStoragePaths();
+    _isAccessibilityEnabled =
+        await AndroidMirrorService.isAccessibilityEnabled();
     notifyListeners();
+  }
+
+  Future<void> openAccessibilitySettings() async {
+    if (!Platform.isAndroid) return;
+    await AndroidMirrorService.openAccessibilitySettings();
+  }
+
+  void _setupMacOsMirrorWindowHandler() {
+    _mirrorWindowChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'remoteAction':
+          final args = call.arguments as Map<dynamic, dynamic>?;
+          if (args == null) return;
+          final map = args.map((k, v) => MapEntry(k.toString(), v));
+          final sid = _activeMirrorSessionId;
+          if (sid != null && enableNativeBridge) {
+            rust_api.sendRemoteInput(
+              sessionId: sid,
+              actionJson: jsonEncode(map),
+            );
+          }
+          break;
+        case 'windowClosed':
+          if (_isMirrorDetached) {
+            _isMirrorDetached = false;
+            notifyListeners();
+          }
+          break;
+      }
+    });
+  }
+
+  Future<void> detachMirrorWindow() async {
+    if (!Platform.isMacOS || !isMirrorActive || _isMirrorDetached) return;
+    _isMirrorDetached = true;
+    notifyListeners();
+    try {
+      await _mirrorWindowChannel.invokeMethod<void>('openFloatingWindow', {
+        'title': _activeMirrorDeviceName ?? 'Android',
+        'width': _mirrorWidth,
+        'height': _mirrorHeight,
+      });
+      final latest = mirrorFrameNotifier.value;
+      if (latest != null) {
+        await _mirrorWindowChannel.invokeMethod<void>(
+          'updateFloatingFrame',
+          {'bytes': latest},
+        );
+      }
+    } catch (_) {
+      _isMirrorDetached = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> attachMirrorWindow() async {
+    if (!_isMirrorDetached) return;
+    _isMirrorDetached = false;
+    notifyListeners();
+    if (Platform.isMacOS) {
+      try {
+        await _mirrorWindowChannel.invokeMethod<void>('closeFloatingWindow');
+      } catch (_) {}
+    }
+  }
+
+  Future<void> startMirrorSession(rust_api.DiscoveredDeviceDto device) async {
+    if (!enableNativeBridge) return;
+    await stopMirrorSession();
+    final sessionId =
+        'mirror-${DateTime.now().microsecondsSinceEpoch}-${device.deviceId.hashCode}';
+    _activeMirrorSessionId = sessionId;
+    _activeMirrorDeviceName = device.deviceName;
+    _mirrorConnecting = true;
+    mirrorFrameNotifier.value = null;
+    notifyListeners();
+
+    try {
+      final stream = rust_api.startMirrorSession(
+        ip: device.ipAddress,
+        port: device.port,
+        peerDeviceId: device.deviceId,
+        sessionId: sessionId,
+        maxWidth: 540,
+        fps: 15,
+        quality: 65,
+      );
+      _mirrorClientFrameSub?.cancel();
+      _mirrorClientFrameSub = stream.listen(
+        (packet) {
+          if (packet.length < 2) return;
+          final kind = packet[0];
+          final payload = Uint8List.sublistView(packet, 1);
+          if (kind == 0x01) {
+            mirrorFrameNotifier.value = payload;
+            if (_isMirrorDetached && Platform.isMacOS) {
+              _mirrorWindowChannel.invokeMethod<void>(
+                'updateFloatingFrame',
+                {'bytes': payload},
+              );
+            }
+          } else if (kind == 0x02 && _mirrorAudioEnabled && Platform.isMacOS) {
+            _mirrorWindowChannel.invokeMethod<void>(
+              'playAudioChunk',
+              {'bytes': payload},
+            );
+          }
+        },
+        onError: (Object err) {
+          _cleanupMirrorState();
+          _bannerMessage = 'Error al conectar pantalla: $err';
+          notifyListeners();
+        },
+        onDone: () {
+          _cleanupMirrorState();
+          notifyListeners();
+        },
+      );
+    } catch (e) {
+      _cleanupMirrorState();
+      _bannerMessage = 'No se pudo iniciar la pantalla remota: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> respondToMirrorRequest(bool accept) async {
+    final prompt = _pendingMirror;
+    if (prompt == null) return;
+    _pendingMirror = null;
+    notifyListeners();
+
+    if (!accept) {
+      try {
+        await rust_api.respondToMirror(
+          sessionId: prompt.sessionId,
+          accept: false,
+          width: 0,
+          height: 0,
+        );
+      } catch (_) {}
+      return;
+    }
+
+    final grant = await AndroidMirrorService.requestScreenCapture(
+      maxWidth: prompt.maxWidth,
+      fps: prompt.fps,
+      quality: prompt.quality,
+    );
+    if (!grant.granted) {
+      try {
+        await rust_api.respondToMirror(
+          sessionId: prompt.sessionId,
+          accept: false,
+          width: 0,
+          height: 0,
+        );
+      } catch (_) {}
+      return;
+    }
+
+    _activeMirrorSessionId = prompt.sessionId;
+    _androidCaptureFrameSub?.cancel();
+    _androidCaptureFrameSub = AndroidMirrorService.frameStream.listen(
+      (jpeg) {
+        final sid = _activeMirrorSessionId;
+        if (sid != null) {
+          rust_api.pushMirrorFrame(sessionId: sid, jpegBytes: jpeg);
+        }
+      },
+      onDone: () {
+        if (_activeMirrorSessionId != null) {
+          stopMirrorSession();
+        }
+      },
+    );
+    _androidAudioSub?.cancel();
+    _androidAudioSub = AndroidMirrorService.audioStream.listen(
+      (pcm) {
+        final sid = _activeMirrorSessionId;
+        if (sid != null) {
+          rust_api.pushMirrorAudio(sessionId: sid, pcmBytes: pcm);
+        }
+      },
+      onError: (_) {},
+    );
+
+    try {
+      await rust_api.respondToMirror(
+        sessionId: prompt.sessionId,
+        accept: true,
+        width: grant.width,
+        height: grant.height,
+      );
+    } catch (e) {
+      _cleanupMirrorState();
+      _bannerMessage = 'No se pudo iniciar la transmisión: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopMirrorSession() async {
+    final sid = _activeMirrorSessionId;
+    _cleanupMirrorState();
+    notifyListeners();
+    if (sid != null && enableNativeBridge) {
+      await rust_api.stopMirrorSession(sessionId: sid);
+    }
+  }
+
+  void _cleanupMirrorState() {
+    _mirrorClientFrameSub?.cancel();
+    _mirrorClientFrameSub = null;
+    _androidCaptureFrameSub?.cancel();
+    _androidCaptureFrameSub = null;
+    _androidAudioSub?.cancel();
+    _androidAudioSub = null;
+    if (Platform.isAndroid && _activeMirrorSessionId != null) {
+      AndroidMirrorService.stopScreenCapture();
+    }
+    if (Platform.isMacOS && _isMirrorDetached) {
+      _mirrorWindowChannel.invokeMethod<void>('closeFloatingWindow');
+    }
+    if (Platform.isMacOS && _mirrorAudioEnabled) {
+      _mirrorWindowChannel.invokeMethod<void>('stopAudioPlayer');
+    }
+    _isMirrorDetached = false;
+    _mirrorAudioEnabled = false;
+    _mirrorScreenDimmed = false;
+    _activeMirrorSessionId = null;
+    _activeMirrorDeviceName = null;
+    _mirrorConnecting = false;
+    mirrorFrameNotifier.value = null;
+  }
+
+  Future<void> setMirrorAudioEnabled(bool enabled) async {
+    final sid = _activeMirrorSessionId;
+    if (sid == null || !enableNativeBridge) return;
+    _mirrorAudioEnabled = enabled;
+    notifyListeners();
+    if (Platform.isMacOS) {
+      try {
+        await _mirrorWindowChannel.invokeMethod<void>(
+          enabled ? 'startAudioPlayer' : 'stopAudioPlayer',
+        );
+      } catch (_) {}
+    }
+    rust_api.sendRemoteInput(
+      sessionId: sid,
+      actionJson: jsonEncode({
+        'action': 'set_audio_enabled',
+        'enabled': enabled,
+      }),
+    );
+  }
+
+  void setMirrorScreenDim(bool enabled) {
+    final sid = _activeMirrorSessionId;
+    if (sid == null || !enableNativeBridge) return;
+    _mirrorScreenDimmed = enabled;
+    notifyListeners();
+    rust_api.sendRemoteInput(
+      sessionId: sid,
+      actionJson: jsonEncode({
+        'action': 'set_screen_dim',
+        'enabled': enabled,
+      }),
+    );
+  }
+
+  void sendRemoteTap(double xNorm, double yNorm) {
+    final sid = _activeMirrorSessionId;
+    if (sid == null || !enableNativeBridge) return;
+    rust_api.sendRemoteInput(
+      sessionId: sid,
+      actionJson: jsonEncode({
+        'action': 'tap',
+        'x_norm': xNorm,
+        'y_norm': yNorm,
+      }),
+    );
+  }
+
+  void sendRemoteSwipe(
+    double startX,
+    double startY,
+    double endX,
+    double endY,
+    int durationMs,
+  ) {
+    final sid = _activeMirrorSessionId;
+    if (sid == null || !enableNativeBridge) return;
+    rust_api.sendRemoteInput(
+      sessionId: sid,
+      actionJson: jsonEncode({
+        'action': 'swipe',
+        'start_x': startX,
+        'start_y': startY,
+        'end_x': endX,
+        'end_y': endY,
+        'duration_ms': durationMs,
+      }),
+    );
+  }
+
+  void sendRemoteGlobalAction(String kind) {
+    final sid = _activeMirrorSessionId;
+    if (sid == null || !enableNativeBridge) return;
+    rust_api.sendRemoteInput(
+      sessionId: sid,
+      actionJson: jsonEncode({
+        'action': 'global_action',
+        'kind': kind,
+      }),
+    );
   }
 
   Future<void> requestExternalStorageAccess() async {
@@ -1041,6 +1439,8 @@ class SharingController extends ChangeNotifier {
   void dispose() {
     _pollTimer?.cancel();
     _eventSub?.cancel();
+    _cleanupMirrorState();
+    mirrorFrameNotifier.dispose();
     if (enableNativeBridge) {
       rust_api.stopEngine();
       _historyDb.close();

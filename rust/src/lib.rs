@@ -267,6 +267,77 @@ impl SharingEngine {
         self.transport.cancel_transfer(transfer_id)
     }
 
+    pub fn respond_to_mirror(
+        &self,
+        session_id: &str,
+        accept: bool,
+        width: u32,
+        height: u32,
+    ) -> SharingResult<()> {
+        self.transport
+            .respond_to_mirror(session_id, accept, width, height)
+    }
+
+    pub fn push_mirror_frame(&self, session_id: &str, jpeg_bytes: Vec<u8>) -> bool {
+        self.transport.push_mirror_frame(session_id, jpeg_bytes)
+    }
+
+    pub fn push_mirror_audio(&self, session_id: &str, pcm_bytes: Vec<u8>) -> bool {
+        self.transport.push_mirror_audio(session_id, pcm_bytes)
+    }
+
+    pub fn send_remote_input(
+        &self,
+        session_id: &str,
+        action: crate::protocol::RemoteAction,
+    ) -> SharingResult<()> {
+        self.transport.send_remote_input(session_id, action)
+    }
+
+    pub fn stop_mirror_session(&self, session_id: &str) {
+        self.transport.stop_mirror_session(session_id);
+    }
+
+    pub fn start_mirror_client<F>(
+        &self,
+        ip: String,
+        port: u16,
+        peer_device_id: String,
+        session_id: String,
+        max_width: u32,
+        fps: u8,
+        quality: u8,
+        on_frame: F,
+    ) -> SharingResult<()>
+    where
+        F: FnMut(Vec<u8>) -> bool + Send + 'static,
+    {
+        let addr: SocketAddr = format!("{ip}:{port}")
+            .parse()
+            .map_err(|e| SharingError::InvalidInput(format!("Invalid address {ip}:{port}: {e}")))?;
+        let transport = self.transport.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = transport
+                .run_mirror_client(
+                    addr,
+                    &peer_device_id,
+                    session_id.clone(),
+                    max_width,
+                    fps,
+                    quality,
+                    on_frame,
+                )
+                .await
+            {
+                let _ = transport.event_tx.send(EngineEvent::MirrorSessionEnded {
+                    session_id,
+                    reason: Some(err.to_string()),
+                });
+            }
+        });
+        Ok(())
+    }
+
     /// Starts sending the provided local photo/video file paths asynchronously on the engine runtime.
     /// Returns the `transfer_id` immediately so the UI can track progress or cancel.
     pub fn start_send_files(

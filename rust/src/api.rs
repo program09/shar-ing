@@ -223,6 +223,81 @@ pub fn cancel_transfer(transfer_id: String) -> bool {
     engine.cancel_transfer(&transfer_id)
 }
 
+/// Starts a screen mirroring client session from macOS to a paired Android peer,
+/// streaming JPEG frames directly to Flutter via `frame_sink`.
+pub fn start_mirror_session(
+    ip: String,
+    port: u16,
+    peer_device_id: String,
+    session_id: String,
+    max_width: u32,
+    fps: u8,
+    quality: u8,
+    frame_sink: StreamSink<Vec<u8>>,
+) -> Result<(), String> {
+    let engine = SharingEngine::current().map_err(|e| e.to_string())?;
+    engine
+        .start_mirror_client(
+            ip,
+            port,
+            peer_device_id,
+            session_id,
+            max_width,
+            fps,
+            quality,
+            move |jpeg| frame_sink.add(jpeg).is_ok(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// Responds to an incoming screen mirror request on Android after MediaProjection consent.
+pub fn respond_to_mirror(
+    session_id: String,
+    accept: bool,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let engine = SharingEngine::current().map_err(|e| e.to_string())?;
+    engine
+        .respond_to_mirror(&session_id, accept, width, height)
+        .map_err(|e| e.to_string())
+}
+
+/// Pushes a captured JPEG screen frame from Android into the active TLS mirror stream.
+#[flutter_rust_bridge::frb(sync)]
+pub fn push_mirror_frame(session_id: String, jpeg_bytes: Vec<u8>) -> bool {
+    let Ok(engine) = SharingEngine::current() else {
+        return false;
+    };
+    engine.push_mirror_frame(&session_id, jpeg_bytes)
+}
+
+/// Pushes a captured PCM audio chunk from Android into the active TLS mirror stream.
+#[flutter_rust_bridge::frb(sync)]
+pub fn push_mirror_audio(session_id: String, pcm_bytes: Vec<u8>) -> bool {
+    let Ok(engine) = SharingEngine::current() else {
+        return false;
+    };
+    engine.push_mirror_audio(&session_id, pcm_bytes)
+}
+
+/// Sends a JSON-encoded RemoteAction (tap, swipe, global_action) from macOS to Android.
+pub fn send_remote_input(session_id: String, action_json: String) -> Result<(), String> {
+    let engine = SharingEngine::current().map_err(|e| e.to_string())?;
+    let action: crate::protocol::RemoteAction =
+        serde_json::from_str(&action_json).map_err(|e| e.to_string())?;
+    engine
+        .send_remote_input(&session_id, action)
+        .map_err(|e| e.to_string())
+}
+
+/// Stops an active screen mirror session on either device.
+pub fn stop_mirror_session(session_id: String) {
+    if let Ok(engine) = SharingEngine::current() {
+        engine.stop_mirror_session(&session_id);
+    }
+}
+
 /// Streams real-time JSON-encoded EngineEvents (pairing codes, incoming offers, progress, completion)
 /// from Rust to Flutter.
 pub fn subscribe_engine_events(sink: StreamSink<String>) -> Result<(), String> {

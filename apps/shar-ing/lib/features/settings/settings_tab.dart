@@ -226,6 +226,47 @@ class _SettingsTabState extends State<SettingsTab> with WidgetsBindingObserver {
             onChanged: widget.controller.setAutoAcceptTransfers,
           ),
         ),
+        if (isAndroid) ...[
+          const SizedBox(height: 20),
+          Text(
+            s.remoteControlSection,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Card(
+            color: widget.controller.isAccessibilityEnabled
+                ? null
+                : theme.colorScheme.secondaryContainer.withValues(alpha: 0.45),
+            child: ListTile(
+              leading: Icon(
+                widget.controller.isAccessibilityEnabled
+                    ? Icons.touch_app_rounded
+                    : Icons.accessibility_new_rounded,
+                color: widget.controller.isAccessibilityEnabled
+                    ? const Color(0xFF34C759)
+                    : theme.colorScheme.primary,
+              ),
+              title: Text(
+                widget.controller.isAccessibilityEnabled
+                    ? s.accessibilityActive
+                    : s.accessibilityRequired,
+              ),
+              subtitle: Text(
+                widget.controller.isAccessibilityEnabled
+                    ? s.accessibilityActiveDesc
+                    : s.accessibilityRequiredDesc,
+              ),
+              trailing: widget.controller.isAccessibilityEnabled
+                  ? null
+                  : FilledButton(
+                      onPressed: widget.controller.openAccessibilitySettings,
+                      child: Text(s.enable),
+                    ),
+            ),
+          ),
+        ],
         const SizedBox(height: 20),
         Text(
           s.destinationFolder,

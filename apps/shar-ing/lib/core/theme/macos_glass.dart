@@ -169,10 +169,18 @@ class MacOsFinderSidebar extends StatelessWidget {
                     onTap: () => onSelectIndex(2),
                   ),
                   _SidebarNavItem(
+                    icon: Icons.phonelink_rounded,
+                    label: s.screenMirror,
+                    selected: selectedIndex == 3,
+                    badgeText: controller.isMirrorActive ? '●' : null,
+                    badgeAccent: controller.isMirrorActive,
+                    onTap: () => onSelectIndex(3),
+                  ),
+                  _SidebarNavItem(
                     icon: Icons.tune_rounded,
                     label: s.settings,
-                    selected: selectedIndex == 3,
-                    onTap: () => onSelectIndex(3),
+                    selected: selectedIndex == 4,
+                    onTap: () => onSelectIndex(4),
                   ),
                   const SizedBox(height: 18),
                   _SidebarSectionLabel(

@@ -77,6 +77,24 @@ class PendingOfferPrompt {
   final int totalBytes;
 }
 
+class PendingMirrorPrompt {
+  const PendingMirrorPrompt({
+    required this.sessionId,
+    required this.requesterDeviceId,
+    required this.requesterDeviceName,
+    required this.maxWidth,
+    required this.fps,
+    required this.quality,
+  });
+
+  final String sessionId;
+  final String requesterDeviceId;
+  final String requesterDeviceName;
+  final int maxWidth;
+  final int fps;
+  final int quality;
+}
+
 class ActiveTransfer {
   const ActiveTransfer({
     required this.transferId,

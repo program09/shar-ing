@@ -21,9 +21,17 @@ pub const MAX_ITEMS_PER_OFFER: usize = 1_000;
 /// mDNS / DNS-SD service type announced by shar-ing devices on the LAN.
 pub const MDNS_SERVICE_TYPE: &str = "_sharing._tcp.local.";
 
-/// Frame type discriminators separating control frames from raw media bytes.
+/// Frame type discriminators separating control frames, file chunks, video frames, and audio frames.
 pub const FRAME_TYPE_CONTROL: u8 = 0x01;
 pub const FRAME_TYPE_DATA: u8 = 0x02;
+pub const FRAME_TYPE_VIDEO_FRAME: u8 = 0x03;
+pub const FRAME_TYPE_AUDIO_FRAME: u8 = 0x04;
+
+/// Maximum accepted compressed video frame size (4 MiB).
+pub const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum accepted PCM audio frame size (256 KiB).
+pub const MAX_AUDIO_FRAME_BYTES: usize = 256 * 1024;
 
 /// Supported photo file extensions (lowercase, without leading dot).
 pub const PHOTO_EXTENSIONS: &[&str] = &[
@@ -78,8 +86,34 @@ pub struct MediaOfferItem {
     pub metadata: MediaMetadata,
 }
 
+/// Remote input actions sent from macOS to Android during a screen mirroring session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RemoteAction {
+    Tap {
+        x_norm: f32,
+        y_norm: f32,
+    },
+    Swipe {
+        start_x: f32,
+        start_y: f32,
+        end_x: f32,
+        end_y: f32,
+        duration_ms: u32,
+    },
+    GlobalAction {
+        kind: String,
+    },
+    SetAudioEnabled {
+        enabled: bool,
+    },
+    SetScreenDim {
+        enabled: bool,
+    },
+}
+
 /// Control messages exchanged over the encrypted TLS session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "PascalCase")]
 pub enum ControlMessage {
     Hello {
@@ -145,6 +179,30 @@ pub enum ControlMessage {
     TransferCancel {
         transfer_id: String,
         reason: Option<String>,
+    },
+    ScreenMirrorRequest {
+        session_id: String,
+        requester_device_id: String,
+        requester_device_name: String,
+        max_width: u32,
+        fps: u8,
+        quality: u8,
+    },
+    ScreenMirrorAccept {
+        session_id: String,
+        width: u32,
+        height: u32,
+    },
+    ScreenMirrorReject {
+        session_id: String,
+        reason: Option<String>,
+    },
+    ScreenMirrorStop {
+        session_id: String,
+    },
+    RemoteInputEvent {
+        session_id: String,
+        action: RemoteAction,
     },
     Error {
         code: String,
@@ -359,13 +417,55 @@ pub async fn write_data_chunk<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads either a data chunk or an out-of-band control message (such as `TransferCancel`).
+/// Writes a compressed screen-mirror video frame (JPEG bytes).
+pub async fn write_video_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    jpeg_bytes: &[u8],
+) -> SharingResult<()> {
+    if jpeg_bytes.len() > MAX_VIDEO_FRAME_BYTES {
+        return Err(SharingError::MessageTooLarge {
+            size: jpeg_bytes.len(),
+            max: MAX_VIDEO_FRAME_BYTES,
+        });
+    }
+    let mut header = [0u8; 5];
+    header[0] = FRAME_TYPE_VIDEO_FRAME;
+    header[1..5].copy_from_slice(&(jpeg_bytes.len() as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(jpeg_bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Writes a raw PCM audio frame (16-bit mono 48kHz).
+pub async fn write_audio_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    pcm_bytes: &[u8],
+) -> SharingResult<()> {
+    if pcm_bytes.len() > MAX_AUDIO_FRAME_BYTES {
+        return Err(SharingError::MessageTooLarge {
+            size: pcm_bytes.len(),
+            max: MAX_AUDIO_FRAME_BYTES,
+        });
+    }
+    let mut header = [0u8; 5];
+    header[0] = FRAME_TYPE_AUDIO_FRAME;
+    header[1..5].copy_from_slice(&(pcm_bytes.len() as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(pcm_bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads either a control message, a binary data chunk, a video frame, or an audio frame.
 pub enum IncomingFrame {
     Control(ControlMessage),
     Data(Vec<u8>),
+    VideoFrame(Vec<u8>),
+    AudioFrame(Vec<u8>),
 }
 
-/// Reads the next framed message (either control or binary data), validating size bounds first.
+/// Reads the next framed message (control, binary data, or video frame), validating size bounds first.
 pub async fn read_next_frame<R: AsyncRead + Unpin>(reader: &mut R) -> SharingResult<IncomingFrame> {
     let mut header = [0u8; 5];
     reader.read_exact(&mut header).await?;
@@ -397,6 +497,28 @@ pub async fn read_next_frame<R: AsyncRead + Unpin>(reader: &mut R) -> SharingRes
             let mut buf = vec![0u8; len];
             reader.read_exact(&mut buf).await?;
             Ok(IncomingFrame::Data(buf))
+        }
+        FRAME_TYPE_VIDEO_FRAME => {
+            if len > MAX_VIDEO_FRAME_BYTES {
+                return Err(SharingError::MessageTooLarge {
+                    size: len,
+                    max: MAX_VIDEO_FRAME_BYTES,
+                });
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).await?;
+            Ok(IncomingFrame::VideoFrame(buf))
+        }
+        FRAME_TYPE_AUDIO_FRAME => {
+            if len > MAX_AUDIO_FRAME_BYTES {
+                return Err(SharingError::MessageTooLarge {
+                    size: len,
+                    max: MAX_AUDIO_FRAME_BYTES,
+                });
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).await?;
+            Ok(IncomingFrame::AudioFrame(buf))
         }
         other => Err(SharingError::Protocol(format!(
             "Unknown frame type: 0x{other:02x}"

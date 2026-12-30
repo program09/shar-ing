@@ -9,6 +9,7 @@ import '../../core/theme/macos_glass.dart';
 import '../discovery/discovery_tab.dart';
 import '../media_gallery/media_gallery_tab.dart';
 import '../pairing/pairing_dialog.dart';
+import '../screen_mirror/screen_mirror_tab.dart';
 import '../settings/settings_tab.dart';
 import '../transfer/incoming_offer_dialog.dart';
 import '../transfer/transfers_tab.dart';
@@ -27,6 +28,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _targetDeviceId;
   bool _pairingDialogOpen = false;
   bool _offerDialogOpen = false;
+  bool _mirrorDialogOpen = false;
   int _lastDropCounter = 0;
   String? _toastMessage;
   Timer? _toastTimer;
@@ -119,18 +121,51 @@ class _HomeScreenState extends State<HomeScreen> {
         _offerDialogOpen = false;
       });
     }
+
+    final mirrorReq = widget.controller.pendingMirror;
+    if (mirrorReq != null && !_mirrorDialogOpen) {
+      _mirrorDialogOpen = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        final s = AppStrings.of(context);
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            icon: const Icon(Icons.screen_share_outlined, size: 36),
+            title: Text(s.incomingMirrorTitle),
+            content: Text(s.incomingMirrorBody(mirrorReq.requesterDeviceName)),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  widget.controller.respondToMirrorRequest(false);
+                },
+                child: Text(s.reject),
+              ),
+              FilledButton.icon(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  widget.controller.respondToMirrorRequest(true);
+                },
+                icon: const Icon(Icons.check),
+                label: Text(s.allow),
+              ),
+            ],
+          ),
+        );
+        _mirrorDialogOpen = false;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final sectionTitles = [
-      s.devices,
-      s.files,
-      s.transfers,
-      s.settings,
-    ];
     final isMac = Platform.isMacOS;
+    final sectionTitles = isMac
+        ? [s.devices, s.files, s.transfers, s.screenMirror, s.settings]
+        : [s.devices, s.files, s.transfers, s.settings];
     final isWide = MediaQuery.sizeOf(context).width >= 760;
     final activeCount = widget.controller.activeTransfers.length;
 
@@ -149,10 +184,12 @@ class _HomeScreenState extends State<HomeScreen> {
         initialTargetDeviceId: _targetDeviceId,
       ),
       TransfersTab(controller: widget.controller),
+      if (isMac) ScreenMirrorTab(controller: widget.controller),
       SettingsTab(controller: widget.controller),
     ];
+    final safeIndex = _selectedIndex.clamp(0, pages.length - 1);
 
-    Widget body = pages[_selectedIndex];
+    Widget body = pages[safeIndex];
     if (widget.controller.startupError != null) {
       body = Column(
         children: [
@@ -340,7 +377,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           child: Row(
                             children: [
                               Text(
-                                sectionTitles[_selectedIndex],
+                                sectionTitles[safeIndex],
                                 style: theme.textTheme.titleMedium?.copyWith(
                                   fontWeight: FontWeight.w600,
                                 ),
